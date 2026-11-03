@@ -47,6 +47,8 @@ class AgentConfig:
     odds_api_key: str = ""
     football_data_api_key: str = ""
     discord_webhook_url: str = ""
+    gemini_api_key: str = ""
+    discord_bot_token: str = ""
     bookmaker: str = "winamax"
     competitions: List[str] = field(
         default_factory=lambda: [
@@ -139,6 +141,8 @@ class AgentConfig:
             odds_api_key=api_key,
             football_data_api_key=os.getenv("FOOTBALL_DATA_API_KEY", "").strip(),
             discord_webhook_url=os.getenv("DISCORD_WEBHOOK_URL", "").strip(),
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            discord_bot_token=os.getenv("DISCORD_BOT_TOKEN", "").strip(),
             bookmaker=os.getenv("BOOKMAKER", "winamax").strip().lower(),
             competitions=competitions,
             markets=markets,

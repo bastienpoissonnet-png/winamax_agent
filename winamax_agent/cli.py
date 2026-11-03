@@ -114,6 +114,23 @@ def parse_args() -> argparse.Namespace:
         default="reports/bankroll.json",
         help="Chemin vers le fichier de suivi bankroll.json",
     )
+    # Chatbot IA conversationnel & Bot Discord
+    parser.add_argument(
+        "--ask",
+        type=str,
+        default=None,
+        help="Pose une question ponctuelle à l'assistant IA sur les paris du jour",
+    )
+    parser.add_argument(
+        "--chat",
+        action="store_true",
+        help="Lance une session interactive de discussion avec l'assistant IA dans le terminal",
+    )
+    parser.add_argument(
+        "--run-bot",
+        action="store_true",
+        help="Démarre le listener du Bot Discord interactif (répond à !ask ou mention)",
+    )
 
     return parser.parse_args()
 
@@ -179,10 +196,65 @@ def main() -> None:
         config.min_ev_threshold = args.min_ev
     if args.output_dir:
         config.output_dir = Path(args.output_dir)
+    if args.bankroll_file:
+        config.bankroll_file = Path(args.bankroll_file)
     if args.interval_hours is not None:
         config.schedule_interval_hours = args.interval_hours
     if args.discord_webhook:
         config.discord_webhook_url = args.discord_webhook.strip()
+
+    # Mode Question ponctuelle (--ask)
+    if args.ask is not None:
+        from winamax_agent.chatbot import BettingChatbot
+        try:
+            chatbot = BettingChatbot(config=config)
+            answer = chatbot.ask(args.ask)
+            print("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+            print(" 🤖 ASSISTANT ANALYTIQUE WINAMAX — RÉPONSE IA")
+            print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+            print(f" ❓ Question : {args.ask}\n")
+            print(answer)
+            print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+            return
+        except Exception as e:
+            print(f"❌ Erreur lors de l'interrogation du Chatbot IA : {e}")
+            sys.exit(1)
+
+    # Mode Chat interactif continu (--chat)
+    if args.chat:
+        from winamax_agent.chatbot import BettingChatbot
+        chatbot = BettingChatbot(config=config)
+        print("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        print(" 💬 SESSION INTERACTIVE — ASSISTANT WINAMAX VALUE BETTING")
+        print(" Tapez 'exit', 'quit' ou 'q' pour quitter la session.")
+        print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+        while True:
+            try:
+                user_input = input("Vous > ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\n👋 Fin de la session interactive.")
+                break
+            if not user_input:
+                continue
+            if user_input.lower() in ("exit", "quit", "q"):
+                print("👋 Fin de la session interactive.")
+                break
+            try:
+                response = chatbot.ask(user_input)
+                print(f"\n🤖 Assistant >\n{response}\n")
+            except Exception as e:
+                print(f"❌ Erreur : {e}\n")
+        return
+
+    # Mode Bot Discord interactif (--run-bot)
+    if args.run_bot:
+        from winamax_agent.discord_bot import run_discord_bot
+        try:
+            run_discord_bot(config=config)
+            return
+        except Exception as e:
+            print(f"❌ Erreur lors du démarrage du Bot Discord : {e}")
+            sys.exit(1)
 
     # Initialize agent
     agent = WinamaxBettingAgent(config=config)
@@ -219,4 +291,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 

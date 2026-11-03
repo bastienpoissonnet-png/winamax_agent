@@ -1,19 +1,21 @@
 """Realistic fixture and odds simulation data for testing and offline runs."""
 
 from __future__ import annotations
+from datetime import datetime
 from typing import List
 from winamax_agent.ingestion.odds_client import MatchFixture, MarketOdds
 
 
 def get_mock_fixtures() -> List[MatchFixture]:
     """Generates realistic football fixtures and Winamax odds for Nations League, L1, PL, and UCL."""
+    today_str = datetime.now().strftime("%Y-%m-%d")
     return [
         # UEFA Nations League: France vs Italie (Choc international au Parc des Princes / Stade de France)
         MatchFixture(
             id="mock_unl_fra_ita",
             sport_key="soccer_uefa_nations_league",
             competition_name="UEFA Nations League",
-            commence_time="2026-10-06T20:45:00Z",
+            commence_time=f"{today_str}T20:45:00Z",
             home_team="France",
             away_team="Italie",
             winamax_odds={
