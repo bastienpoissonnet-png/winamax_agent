@@ -14,10 +14,12 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY pyproject.toml ./
-COPY winamax_agent ./winamax_agent
+COPY --chown=appuser:appuser pyproject.toml ./
+COPY --chown=appuser:appuser winamax_agent ./winamax_agent
 
-RUN mkdir -p /app/data/cache && chown -R appuser:appuser /app/data
+RUN chmod -R u+rwX,go+rX /app/winamax_agent /app/pyproject.toml \
+    && mkdir -p /app/data/cache \
+    && chown -R appuser:appuser /app/data
 
 USER appuser
 
