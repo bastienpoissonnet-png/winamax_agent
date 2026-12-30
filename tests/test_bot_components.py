@@ -11,6 +11,7 @@ try:
         build_bets_embed,
         build_report_card_specs,
         build_settlement_embed,
+        compute_real_ev_pct,
         split_discord_message,
     )
     HAS_DISCORD = True
@@ -86,6 +87,19 @@ class TestBotComponents(unittest.TestCase):
         cmd_names = {cmd.name for cmd in bot.tree.get_commands()}
         expected = {"analyse", "bankroll", "paris", "historique", "parier", "resultat", "reglement"}
         self.assertTrue(expected.issubset(cmd_names))
+
+    def test_compute_real_ev_pct_and_bookmaker_label(self):
+        # 67% prob @ 1.54 -> +3.18%, @ 1.43 -> -4.19%
+        self.assertEqual(compute_real_ev_pct(67.0, 1.54), 3.18)
+        self.assertEqual(compute_real_ev_pct(67.0, 1.43), -4.19)
+        self.assertIsNone(compute_real_ev_pct(None, 1.50))
+
+        agent = WinamaxBettingAgent(config=self.config, db=self.db)
+        report = agent.run_daily_analysis()
+        _, rec_ids = self.db.save_analysis_run(report)
+        specs = build_report_card_specs(report, rec_ids=rec_ids, bankroll_snapshot=self.db.get_bankroll())
+        if report.top_recommendation:
+            self.assertIn(report.top_recommendation.bookmaker, specs[2]["embed"]["description"])
 
 
 if __name__ == "__main__":

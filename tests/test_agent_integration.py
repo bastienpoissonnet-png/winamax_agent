@@ -328,6 +328,15 @@ class TestAgentIntegration(unittest.TestCase):
         self.assertIn("OPPORTUNITÉ VALIDÉE", report.top_recommendation.status_badge)
         self.assertGreater(report.top_recommendation.ev_pct, 0.0)
 
+    def test_double_chance_disabled_by_default(self):
+        """Ensures synthetic Double Chance (1X/X2) markets are disabled by default."""
+        self.assertFalse(self.config.enable_double_chance)
+        fixtures = self.agent.fetch_fixtures()
+        for fix in fixtures:
+            opps = self.agent.analyze_fixture(fix)
+            dc_opps = [o for o in opps if "Double Chance" in o.market_type or o.selection_key in ("1x", "x2")]
+            self.assertEqual(dc_opps, [], f"Double Chance trouvée pour {fix.home_team} vs {fix.away_team}")
+
 
 if __name__ == "__main__":
     unittest.main()

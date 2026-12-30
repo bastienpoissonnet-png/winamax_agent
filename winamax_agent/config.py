@@ -47,7 +47,8 @@ class AgentConfig:
     odds_api_key: str = ""
     football_data_api_key: str = ""
     discord_webhook_url: str = ""
-    bookmaker: str = "winamax"
+    bookmaker: str = "winamax_fr"
+    enable_double_chance: bool = False
     competitions: List[str] = field(
         default_factory=lambda: [
             "soccer_uefa_nations_league",
@@ -171,11 +172,14 @@ class AgentConfig:
                 if val not in discord_channel_ids:
                     discord_channel_ids.append(val)
 
+        from winamax_agent.ingestion.odds_client import normalize_bookmaker_key
+
         return cls(
             odds_api_key=api_key,
             football_data_api_key=os.getenv("FOOTBALL_DATA_API_KEY", "").strip(),
             discord_webhook_url=os.getenv("DISCORD_WEBHOOK_URL", "").strip(),
-            bookmaker=os.getenv("BOOKMAKER", "winamax").strip().lower(),
+            bookmaker=normalize_bookmaker_key(os.getenv("BOOKMAKER", "winamax_fr")),
+            enable_double_chance=os.getenv("ENABLE_DOUBLE_CHANCE", "false").strip().lower() in ("true", "1", "yes", "t"),
             competitions=competitions,
             markets=markets,
             total_bankroll=active_bankroll,

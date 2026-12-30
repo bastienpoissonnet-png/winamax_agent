@@ -6,10 +6,41 @@ import logging
 import time
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+# Clés officielles The Odds API v4 (regions=eu) pour les bookmakers agréés ANJ (France)
+BOOKMAKER_ALIASES: Dict[str, str] = {
+    "winamax": "winamax_fr",
+    "betclic": "betclic_fr",
+    "unibet": "unibet_fr",
+    "parionssport": "parionssport_fr",
+    "parions_sport": "parionssport_fr",
+}
+FR_ANJ_BOOKMAKERS = ("winamax_fr", "betclic_fr", "unibet_fr", "parionssport_fr")
+BOOKMAKER_DISPLAY_NAMES: Dict[str, str] = {
+    "winamax_fr": "Winamax FR",
+    "betclic_fr": "Betclic FR",
+    "unibet_fr": "Unibet FR",
+    "parionssport_fr": "Parions Sport FR",
+    "winamax": "Winamax FR",
+}
+SHARP_BOOKMAKER_KEY = "pinnacle"
+SUPPORTED_TOTAL_POINTS = (1.5, 2.5, 3.5)
+
+
+def normalize_bookmaker_key(key: str) -> str:
+    """Normalise une clé bookmaker (ex: 'winamax' -> 'winamax_fr')."""
+    cleaned = (key or "").strip().lower()
+    return BOOKMAKER_ALIASES.get(cleaned, cleaned or "winamax_fr")
+
+
+def get_bookmaker_display_name(key: str) -> str:
+    """Retourne le nom lisible d'un bookmaker à partir de sa clé The Odds API."""
+    cleaned = (key or "").strip().lower()
+    return BOOKMAKER_DISPLAY_NAMES.get(cleaned, cleaned or "Winamax FR")
 
 
 @dataclass
@@ -30,6 +61,8 @@ class MatchFixture:
     home_team: str
     away_team: str
     winamax_odds: Dict[str, MarketOdds]
+    bookmaker_name: str = "Winamax FR"
+    sharp_odds: Dict[str, MarketOdds] = field(default_factory=dict)
 
 
 class TheOddsApiClient:
@@ -40,12 +73,12 @@ class TheOddsApiClient:
     def __init__(
         self,
         api_key: str,
-        preferred_bookmaker: str = "winamax",
+        preferred_bookmaker: str = "winamax_fr",
         cache_ttl_seconds: int = 7200,
         db: Optional[Any] = None,
     ):
         self.api_key = api_key
-        self.preferred_bookmaker = preferred_bookmaker.lower()
+        self.preferred_bookmaker = normalize_bookmaker_key(preferred_bookmaker)
         self.cache_ttl = cache_ttl_seconds
         self.db = db
         self._cache: Dict[str, tuple[float, Any]] = {}
@@ -145,61 +178,40 @@ class TheOddsApiClient:
             commence_time = event.get("commence_time", "")
             bookmakers_list = event.get("bookmakers", [])
 
-            # Look for preferred bookmaker first (Winamax), or fall back to any FR/EU bookmaker
+            # Sélection stricte : bookmaker préféré, puis uniquement les bookmakers FR agréés ANJ
             chosen_bm = None
             for bm in bookmakers_list:
-                if bm.get("key", "").lower() == self.preferred_bookmaker:
+                if normalize_bookmaker_key(bm.get("key", "")) == self.preferred_bookmaker:
                     chosen_bm = bm
                     break
 
-            # Fallback to betclic, unibet_fr, or first available if Winamax not present
             if not chosen_bm and bookmakers_list:
-                for candidate in ["betclic", "unibet_fr", "bwin", "pinnacle"]:
+                for candidate in FR_ANJ_BOOKMAKERS:
                     for bm in bookmakers_list:
                         if bm.get("key", "").lower() == candidate:
                             chosen_bm = bm
                             break
                     if chosen_bm:
                         break
-                if not chosen_bm:
-                    chosen_bm = bookmakers_list[0]
 
             if not chosen_bm:
+                logger.debug(
+                    "Match ignoré (%s vs %s) : aucun bookmaker FR ANJ (%s) disponible.",
+                    home_team,
+                    away_team,
+                    ", ".join(FR_ANJ_BOOKMAKERS),
+                )
                 continue
 
-            parsed_markets: Dict[str, MarketOdds] = {}
-            for market in chosen_bm.get("markets", []):
-                m_key = market.get("key")
-                outcomes: Dict[str, float] = {}
+            chosen_bm_key = (chosen_bm.get("key") or "").strip().lower()
+            parsed_markets = self._parse_bookmaker_markets(chosen_bm, home_team, away_team)
 
-                if m_key == "h2h":
-                    for out in market.get("outcomes", []):
-                        name = out.get("name")
-                        price = float(out.get("price", 0.0))
-                        if name == home_team:
-                            outcomes["home"] = price
-                        elif name == away_team:
-                            outcomes["away"] = price
-                        elif name.lower() in ("draw", "nul", "match nul"):
-                            outcomes["draw"] = price
-
-                elif m_key == "totals":
-                    for out in market.get("outcomes", []):
-                        name = out.get("name", "").lower()
-                        point = out.get("point", 2.5)
-                        price = float(out.get("price", 0.0))
-                        if point == 2.5:
-                            if name == "over":
-                                outcomes["over_2.5"] = price
-                            elif name == "under":
-                                outcomes["under_2.5"] = price
-
-                if outcomes:
-                    parsed_markets[m_key] = MarketOdds(
-                        bookmaker=chosen_bm.get("key"),
-                        market_key=m_key,
-                        outcomes=outcomes,
-                    )
+            # Ligne sharp Pinnacle (0 requête API supplémentaire) pour l'ancrage de probabilité réelle
+            sharp_markets: Dict[str, MarketOdds] = {}
+            for bm in bookmakers_list:
+                if (bm.get("key") or "").strip().lower() == SHARP_BOOKMAKER_KEY:
+                    sharp_markets = self._parse_bookmaker_markets(bm, home_team, away_team)
+                    break
 
             if parsed_markets:
                 fixtures.append(
@@ -211,8 +223,54 @@ class TheOddsApiClient:
                         home_team=home_team,
                         away_team=away_team,
                         winamax_odds=parsed_markets,
+                        bookmaker_name=get_bookmaker_display_name(chosen_bm_key),
+                        sharp_odds=sharp_markets,
                     )
                 )
 
         return fixtures
+
+    @staticmethod
+    def _parse_bookmaker_markets(
+        bm: Dict[str, Any],
+        home_team: str,
+        away_team: str,
+    ) -> Dict[str, MarketOdds]:
+        """Parse les marchés h2h et totals (lignes 1.5, 2.5, 3.5) d'un bookmaker."""
+        parsed_markets: Dict[str, MarketOdds] = {}
+        bm_key = bm.get("key", "")
+        for market in bm.get("markets", []):
+            m_key = market.get("key")
+            outcomes: Dict[str, float] = {}
+
+            if m_key == "h2h":
+                for out in market.get("outcomes", []):
+                    name = out.get("name")
+                    price = float(out.get("price", 0.0))
+                    if name == home_team:
+                        outcomes["home"] = price
+                    elif name == away_team:
+                        outcomes["away"] = price
+                    elif (name or "").lower() in ("draw", "nul", "match nul"):
+                        outcomes["draw"] = price
+
+            elif m_key == "totals":
+                for out in market.get("outcomes", []):
+                    name = (out.get("name") or "").lower()
+                    raw_point = out.get("point", 2.5)
+                    try:
+                        point = float(raw_point)
+                    except (TypeError, ValueError):
+                        continue
+                    price = float(out.get("price", 0.0))
+                    if point in SUPPORTED_TOTAL_POINTS and name in ("over", "under"):
+                        outcomes[f"{name}_{point:.1f}"] = price
+
+            if outcomes:
+                parsed_markets[m_key] = MarketOdds(
+                    bookmaker=bm_key,
+                    market_key=m_key,
+                    outcomes=outcomes,
+                )
+        return parsed_markets
 

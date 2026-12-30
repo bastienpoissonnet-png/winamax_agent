@@ -93,6 +93,16 @@ def split_discord_message(text: str, limit: int = 1950) -> List[str]:
     return chunks
 
 
+def compute_real_ev_pct(model_prob_pct: Optional[float], actual_odds: float) -> Optional[float]:
+    """Recalcule l'EV (%) réelle pour une probabilité modèle (%) et la cote réelle saisie."""
+    if model_prob_pct is None:
+        return None
+    prob = float(model_prob_pct) / 100.0
+    if prob <= 0.0 or actual_odds < 1.0:
+        return None
+    return round(((prob * float(actual_odds)) - 1.0) * 100.0, 2)
+
+
 def _parse_float_input(raw: str, field_name: str) -> float:
     cleaned = (raw or "").strip().replace(",", ".").replace("€", "").strip()
     try:
@@ -168,7 +178,7 @@ def build_report_card_specs(
             ev_pct=rec.ev_pct,
             prob_pct=rec.model_true_prob_pct,
         )
-        lines = [f"**{rec.match_title}**", f"*{rec.competition} — {rec.kickoff}*", table]
+        lines = [f"**{rec.match_title}**", f"*{rec.competition} • {rec.bookmaker} — {rec.kickoff}*", table]
         if rec.is_fallback:
             lines.append(f"💰 **Mise conseillée : {rec.stake_eur:.2f} €** *(Option de secours)*")
         else:
@@ -406,14 +416,27 @@ class ConfirmBetModal(discord.ui.Modal, title="Enregistrer le pari pris"):
                 ),
             )
             pot_win = round(stake * (odds - 1.0), 2)
+            real_ev_pct = compute_real_ev_pct(self.rec.get("model_prob_pct"), odds)
+            desc_lines = [
+                f"**{bet['match_title']}**",
+                f"Sélection : `{bet['selection_label']}` @ **{odds:.2f}**",
+                f"Mise : **{stake:.2f} €** | Gain net potentiel : **+{pot_win:.2f} €**",
+            ]
+            color = DISCORD_COLOR_GREEN
+            title = f"✅ Pari #{bet['id']} enregistré (en cours)"
+            if real_ev_pct is not None:
+                if real_ev_pct > 0:
+                    desc_lines.append(f"EV réelle à **{odds:.2f}** : **{real_ev_pct:+.2f}%** *(reste positive)*")
+                else:
+                    color = DISCORD_COLOR_YELLOW
+                    title = f"⚠️ Pari #{bet['id']} enregistré (EV négative à cette cote)"
+                    desc_lines.append(
+                        f"⚠️ **À cette cote réelle ({odds:.2f}), l'EV devient négative ({real_ev_pct:+.2f}%).**"
+                    )
             embed = discord.Embed(
-                title=f"✅ Pari #{bet['id']} enregistré (en cours)",
-                description=(
-                    f"**{bet['match_title']}**\n"
-                    f"Sélection : `{bet['selection_label']}` @ **{odds:.2f}**\n"
-                    f"Mise : **{stake:.2f} €** | Gain net potentiel : **+{pot_win:.2f} €**"
-                ),
-                color=DISCORD_COLOR_GREEN,
+                title=title,
+                description="\n".join(desc_lines),
+                color=color,
             )
             if note:
                 embed.set_footer(text=f"Note : {note}")

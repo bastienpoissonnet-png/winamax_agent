@@ -158,10 +158,16 @@ class WinamaxBettingAgent:
                 margin_res = analyze_market_margin(h2h_odds)
                 fair_probs = margin_res.fair_probs_multiplicative
 
+                # Ancre de probabilité réelle : Pinnacle (ligne sharp) si disponible, sinon bookmaker FR
+                anchor_probs = fair_probs
+                sharp_h2h = fixture.sharp_odds.get("h2h") if hasattr(fixture, "sharp_odds") else None
+                if sharp_h2h and all(k in sharp_h2h.outcomes for k in ["home", "draw", "away"]):
+                    anchor_probs = analyze_market_margin(sharp_h2h.outcomes).fair_probs_multiplicative
+
                 # Calibrer les probabilités sur le consensus de marché (Bayesian shrinkage)
                 calibrated_probs = self.stats_provider.calibrate_probabilities_with_market_anchor(
                     raw_model_probs=raw_model_probs,
-                    fair_bookmaker_probs=fair_probs,
+                    fair_bookmaker_probs=anchor_probs,
                     home_metrics=home_metrics,
                     away_metrics=away_metrics,
                     max_realistic_edge=self.config.max_realistic_edge,
@@ -227,83 +233,84 @@ class WinamaxBettingAgent:
                     )
                     opportunities.append(opp)
 
-                # Marché Double Chance (1X, X2) - Haute sécurité & forte probabilité
-                dc_market = fixture.winamax_odds.get("double_chance")
-                o_home = h2h_odds["home"]
-                o_draw = h2h_odds["draw"]
-                o_away = h2h_odds["away"]
+                # Marché Double Chance (1X, X2) — désactivé par défaut (non coté par The Odds API)
+                if self.config.enable_double_chance:
+                    dc_market = fixture.winamax_odds.get("double_chance")
+                    o_home = h2h_odds["home"]
+                    o_draw = h2h_odds["draw"]
+                    o_away = h2h_odds["away"]
 
-                if dc_market and "1x" in dc_market.outcomes:
-                    odds_1x = dc_market.outcomes["1x"]
-                else:
-                    odds_1x = round(1.0 / ((1.0 / o_home) + (1.0 / o_draw)), 2)
+                    if dc_market and "1x" in dc_market.outcomes:
+                        odds_1x = dc_market.outcomes["1x"]
+                    else:
+                        odds_1x = round(1.0 / ((1.0 / o_home) + (1.0 / o_draw)), 2)
 
-                if dc_market and "x2" in dc_market.outcomes:
-                    odds_x2 = dc_market.outcomes["x2"]
-                else:
-                    odds_x2 = round(1.0 / ((1.0 / o_draw) + (1.0 / o_away)), 2)
+                    if dc_market and "x2" in dc_market.outcomes:
+                        odds_x2 = dc_market.outcomes["x2"]
+                    else:
+                        odds_x2 = round(1.0 / ((1.0 / o_draw) + (1.0 / o_away)), 2)
 
-                fair_prob_1x = fair_probs["home"] + fair_probs["draw"]
-                fair_prob_x2 = fair_probs["draw"] + fair_probs["away"]
+                    fair_prob_1x = fair_probs["home"] + fair_probs["draw"]
+                    fair_prob_x2 = fair_probs["draw"] + fair_probs["away"]
 
-                true_prob_1x = calibrated_probs.get("1x", fair_prob_1x)
-                true_prob_x2 = calibrated_probs.get("x2", fair_prob_x2)
+                    true_prob_1x = calibrated_probs.get("1x", fair_prob_1x)
+                    true_prob_x2 = calibrated_probs.get("x2", fair_prob_x2)
 
-                if self.config.absolute_min_odds <= odds_1x <= 10.00:
-                    pitch_dyn_1x = self.stats_provider.generate_pitch_dynamic(
-                        home_team=fixture.home_team,
-                        away_team=fixture.away_team,
-                        home_metrics=home_metrics,
-                        away_metrics=away_metrics,
-                        market_key="Double Chance (Sécurisation)",
-                        selection_key="1x",
-                    )
-                    opp_1x = evaluate_bet(
-                        competition=fixture.competition_name,
-                        home_team=fixture.home_team,
-                        away_team=fixture.away_team,
-                        market_type="Double Chance (Sécurisation)",
-                        selection=f"{fixture.home_team} ou Nul (1X)",
-                        selection_key="1x",
-                        winamax_odds=odds_1x,
-                        fair_bookmaker_prob=fair_prob_1x,
-                        model_true_prob=true_prob_1x,
-                        min_ev_threshold=self.config.min_ev_threshold,
-                        min_odds=self.config.min_odds,
-                        max_odds=self.config.max_odds,
-                        min_prob_threshold=self.config.min_prob_threshold,
-                        min_prob_low_odds=self.config.min_prob_low_odds,
-                        pitch_dynamic=pitch_dyn_1x,
-                    )
-                    opportunities.append(opp_1x)
+                    if self.config.absolute_min_odds <= odds_1x <= 10.00:
+                        pitch_dyn_1x = self.stats_provider.generate_pitch_dynamic(
+                            home_team=fixture.home_team,
+                            away_team=fixture.away_team,
+                            home_metrics=home_metrics,
+                            away_metrics=away_metrics,
+                            market_key="Double Chance (Sécurisation)",
+                            selection_key="1x",
+                        )
+                        opp_1x = evaluate_bet(
+                            competition=fixture.competition_name,
+                            home_team=fixture.home_team,
+                            away_team=fixture.away_team,
+                            market_type="Double Chance (Sécurisation)",
+                            selection=f"{fixture.home_team} ou Nul (1X)",
+                            selection_key="1x",
+                            winamax_odds=odds_1x,
+                            fair_bookmaker_prob=fair_prob_1x,
+                            model_true_prob=true_prob_1x,
+                            min_ev_threshold=self.config.min_ev_threshold,
+                            min_odds=self.config.min_odds,
+                            max_odds=self.config.max_odds,
+                            min_prob_threshold=self.config.min_prob_threshold,
+                            min_prob_low_odds=self.config.min_prob_low_odds,
+                            pitch_dynamic=pitch_dyn_1x,
+                        )
+                        opportunities.append(opp_1x)
 
-                if self.config.absolute_min_odds <= odds_x2 <= 10.00:
-                    pitch_dyn_x2 = self.stats_provider.generate_pitch_dynamic(
-                        home_team=fixture.home_team,
-                        away_team=fixture.away_team,
-                        home_metrics=home_metrics,
-                        away_metrics=away_metrics,
-                        market_key="Double Chance (Sécurisation)",
-                        selection_key="x2",
-                    )
-                    opp_x2 = evaluate_bet(
-                        competition=fixture.competition_name,
-                        home_team=fixture.home_team,
-                        away_team=fixture.away_team,
-                        market_type="Double Chance (Sécurisation)",
-                        selection=f"Nul ou {fixture.away_team} (X2)",
-                        selection_key="x2",
-                        winamax_odds=odds_x2,
-                        fair_bookmaker_prob=fair_prob_x2,
-                        model_true_prob=true_prob_x2,
-                        min_ev_threshold=self.config.min_ev_threshold,
-                        min_odds=self.config.min_odds,
-                        max_odds=self.config.max_odds,
-                        min_prob_threshold=self.config.min_prob_threshold,
-                        min_prob_low_odds=self.config.min_prob_low_odds,
-                        pitch_dynamic=pitch_dyn_x2,
-                    )
-                    opportunities.append(opp_x2)
+                    if self.config.absolute_min_odds <= odds_x2 <= 10.00:
+                        pitch_dyn_x2 = self.stats_provider.generate_pitch_dynamic(
+                            home_team=fixture.home_team,
+                            away_team=fixture.away_team,
+                            home_metrics=home_metrics,
+                            away_metrics=away_metrics,
+                            market_key="Double Chance (Sécurisation)",
+                            selection_key="x2",
+                        )
+                        opp_x2 = evaluate_bet(
+                            competition=fixture.competition_name,
+                            home_team=fixture.home_team,
+                            away_team=fixture.away_team,
+                            market_type="Double Chance (Sécurisation)",
+                            selection=f"Nul ou {fixture.away_team} (X2)",
+                            selection_key="x2",
+                            winamax_odds=odds_x2,
+                            fair_bookmaker_prob=fair_prob_x2,
+                            model_true_prob=true_prob_x2,
+                            min_ev_threshold=self.config.min_ev_threshold,
+                            min_odds=self.config.min_odds,
+                            max_odds=self.config.max_odds,
+                            min_prob_threshold=self.config.min_prob_threshold,
+                            min_prob_low_odds=self.config.min_prob_low_odds,
+                            pitch_dynamic=pitch_dyn_x2,
+                        )
+                        opportunities.append(opp_x2)
 
         # 3. Marchés Totaux de Buts analysés par lignes binaires complémentaires (1.5, 2.5, 3.5)
         if "totals" in fixture.winamax_odds:
@@ -323,11 +330,21 @@ class WinamaxBettingAgent:
                     margin_res = analyze_market_margin(pair_odds)
                     fair_pair = margin_res.fair_probs_multiplicative
 
+                    # Ancre sharp Pinnacle si disponible sur la même ligne
+                    anchor_pair = fair_pair
+                    sharp_totals = fixture.sharp_odds.get("totals") if hasattr(fixture, "sharp_odds") else None
+                    if sharp_totals and over_k in sharp_totals.outcomes and under_k in sharp_totals.outcomes:
+                        sharp_pair = {
+                            over_k: sharp_totals.outcomes[over_k],
+                            under_k: sharp_totals.outcomes[under_k],
+                        }
+                        anchor_pair = analyze_market_margin(sharp_pair).fair_probs_multiplicative
+
                     for sel_k, sel_txt in [(over_k, over_txt), (under_k, under_txt)]:
                         o_val = pair_odds[sel_k]
                         if o_val < self.config.absolute_min_odds or o_val > 10.00:
                             continue
-                        p_fair = fair_pair[sel_k]
+                        p_fair = anchor_pair[sel_k]
                         p_raw_model = raw_model_probs.get(sel_k, p_fair)
 
                         # Ancrage et shrinkage
@@ -468,7 +485,7 @@ class WinamaxBettingAgent:
                 kickoff=kickoff,
                 market_name=opp.market_type,
                 selection_label=opp.selection,
-                bookmaker="Winamax",
+                bookmaker=matching_fix.bookmaker_name if matching_fix else "Winamax FR",
                 winamax_odds=opp.odds,
                 raw_implied_prob_pct=opp.raw_implied_prob * 100.0,
                 fair_bookmaker_prob_pct=opp.fair_bookmaker_prob * 100.0,
@@ -573,7 +590,7 @@ class WinamaxBettingAgent:
                         kickoff=kickoff,
                         market_name=best_today_fb.market_type,
                         selection_label=best_today_fb.selection,
-                        bookmaker="Winamax",
+                        bookmaker=matching_fix.bookmaker_name if matching_fix else "Winamax FR",
                         winamax_odds=best_today_fb.odds,
                         raw_implied_prob_pct=best_today_fb.raw_implied_prob * 100.0,
                         fair_bookmaker_prob_pct=best_today_fb.fair_bookmaker_prob * 100.0,
@@ -659,7 +676,7 @@ class WinamaxBettingAgent:
                         kickoff=kickoff,
                         market_name=best_ev_opp.market_type,
                         selection_label=best_ev_opp.selection,
-                        bookmaker="Winamax",
+                        bookmaker=matching_fix.bookmaker_name if matching_fix else "Winamax FR",
                         winamax_odds=best_ev_opp.odds,
                         raw_implied_prob_pct=best_ev_opp.raw_implied_prob * 100.0,
                         fair_bookmaker_prob_pct=best_ev_opp.fair_bookmaker_prob * 100.0,
@@ -743,7 +760,7 @@ class WinamaxBettingAgent:
                 kickoff=kickoff,
                 market_name=best_simple_fb.market_type,
                 selection_label=best_simple_fb.selection,
-                bookmaker="Winamax",
+                bookmaker=matching_fix.bookmaker_name if matching_fix else "Winamax FR",
                 winamax_odds=best_simple_fb.odds,
                 raw_implied_prob_pct=best_simple_fb.raw_implied_prob * 100.0,
                 fair_bookmaker_prob_pct=best_simple_fb.fair_bookmaker_prob * 100.0,
@@ -902,7 +919,7 @@ class WinamaxBettingAgent:
                 kickoff=kickoff,
                 market_name=best_ls.market_type,
                 selection_label=best_ls.selection,
-                bookmaker="Winamax",
+                bookmaker=matching_fix.bookmaker_name if matching_fix else "Winamax FR",
                 winamax_odds=best_ls.odds,
                 raw_implied_prob_pct=best_ls.raw_implied_prob * 100.0,
                 fair_bookmaker_prob_pct=best_ls.fair_bookmaker_prob * 100.0,
@@ -962,7 +979,7 @@ class WinamaxBettingAgent:
                     kickoff=kickoff,
                     market_name=best_high_fb.market_type,
                     selection_label=best_high_fb.selection,
-                    bookmaker="Winamax",
+                    bookmaker=matching_fix.bookmaker_name if matching_fix else "Winamax FR",
                     winamax_odds=best_high_fb.odds,
                     raw_implied_prob_pct=best_high_fb.raw_implied_prob * 100.0,
                     fair_bookmaker_prob_pct=best_high_fb.fair_bookmaker_prob * 100.0,
