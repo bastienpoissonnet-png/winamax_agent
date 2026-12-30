@@ -1,12 +1,29 @@
 """Unit tests for TheOddsApiClient FR ANJ bookmaker mapping, Pinnacle sharp anchor & totals."""
 
+import json
 import unittest
+import urllib.error
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from unittest.mock import patch
 
 from winamax_agent.ingestion.odds_client import (
     TheOddsApiClient,
     get_bookmaker_display_name,
     normalize_bookmaker_key,
 )
+
+
+class _FakeHttpResp(BytesIO):
+    def __init__(self, data: bytes, headers=None):
+        super().__init__(data)
+        self.headers = headers or {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
 
 
 class TestOddsClient(unittest.TestCase):
@@ -159,6 +176,81 @@ class TestOddsClient(unittest.TestCase):
         self.assertEqual(fixtures[0].bookmaker_name, "Betclic FR")
         self.assertEqual(fixtures[0].winamax_odds["h2h"].outcomes["home"], 2.35)
         self.assertEqual(fixtures[0].sharp_odds["h2h"].outcomes["home"], 2.50)
+
+    def test_prefilter_skips_odds_call_when_no_upcoming_events(self):
+        client = TheOddsApiClient(api_key="fake", preferred_bookmaker="winamax_fr")
+        called_urls = []
+
+        def fake_urlopen(req, timeout=15):
+            called_urls.append(req.full_url)
+            return _FakeHttpResp(b"[]")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            fixtures = client.fetch_odds_for_sport("soccer_uefa_nations_league", horizon_hours=72)
+
+        self.assertEqual(fixtures, [])
+        self.assertEqual(len(called_urls), 1)
+        self.assertIn("/events?", called_urls[0])
+        self.assertNotIn("/odds/", called_urls[0])
+
+    def test_prefilter_skips_odds_call_on_404_inactive_league(self):
+        client = TheOddsApiClient(api_key="fake", preferred_bookmaker="winamax_fr")
+        called_urls = []
+
+        def fake_urlopen(req, timeout=15):
+            called_urls.append(req.full_url)
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            fixtures = client.fetch_odds_for_sport("soccer_uefa_nations_league", horizon_hours=72)
+
+        self.assertEqual(fixtures, [])
+        self.assertEqual(len(called_urls), 1)
+        self.assertIn("/events?", called_urls[0])
+
+    def test_prefilter_calls_odds_when_event_is_within_horizon(self):
+        client = TheOddsApiClient(api_key="fake", preferred_bookmaker="winamax_fr")
+        called_urls = []
+        kickoff = (datetime.now(timezone.utc) + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        events_payload = [{"id": "evt_1", "commence_time": kickoff}]
+        odds_payload = [
+            {
+                "id": "evt_1",
+                "home_team": "PSG",
+                "away_team": "Nice",
+                "commence_time": kickoff,
+                "bookmakers": [
+                    {
+                        "key": "winamax_fr",
+                        "markets": [
+                            {
+                                "key": "h2h",
+                                "outcomes": [
+                                    {"name": "PSG", "price": 1.50},
+                                    {"name": "Draw", "price": 4.20},
+                                    {"name": "Nice", "price": 6.00},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+
+        def fake_urlopen(req, timeout=15):
+            called_urls.append(req.full_url)
+            if "/events?" in req.full_url:
+                return _FakeHttpResp(json.dumps(events_payload).encode())
+            return _FakeHttpResp(json.dumps(odds_payload).encode(), headers={"x-requests-remaining": "480"})
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            fixtures = client.fetch_odds_for_sport("soccer_france_ligue_one", horizon_hours=72)
+
+        self.assertEqual(len(called_urls), 2)
+        self.assertIn("/events?", called_urls[0])
+        self.assertIn("/odds/", called_urls[1])
+        self.assertEqual(len(fixtures), 1)
+        self.assertEqual(fixtures[0].bookmaker_name, "Winamax FR")
 
 
 if __name__ == "__main__":

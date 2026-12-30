@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import logging
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -83,12 +85,64 @@ class TheOddsApiClient:
         self.db = db
         self._cache: Dict[str, tuple[float, Any]] = {}
 
+    def has_upcoming_events(self, sport_key: str, horizon_hours: int = 72) -> bool:
+        """Vérifie via l'endpoint gratuit /events (0 crédit) si la ligue a un match dans l'horizon."""
+        if not self.api_key:
+            return False
+
+        now_utc = datetime.now(timezone.utc)
+        end_utc = now_utc + timedelta(hours=max(1, int(horizon_hours)))
+        params = {
+            "apiKey": self.api_key,
+            "dateFormat": "iso",
+            "commenceTimeFrom": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "commenceTimeTo": end_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        url = f"{self.BASE_URL}/{sport_key}/events?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "WinamaxBettingAgent/1.0",
+                "Accept": "application/json",
+            },
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=15) as response:
+                events = json.loads(response.read().decode("utf-8"))
+                if not isinstance(events, list) or not events:
+                    return False
+                for ev in events:
+                    raw_ct = (ev or {}).get("commence_time", "")
+                    if not raw_ct:
+                        continue
+                    try:
+                        ct = datetime.fromisoformat(raw_ct.replace("Z", "+00:00"))
+                        if ct.tzinfo is None:
+                            ct = ct.replace(tzinfo=timezone.utc)
+                        if now_utc <= ct <= end_utc:
+                            return True
+                    except Exception:
+                        return True
+                return False
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                logger.info("Ligue %s inactive/hors saison (HTTP 404 sur /events) — 0 crédit consommé.", sport_key)
+                return False
+            logger.warning("Erreur HTTP %s sur /events pour %s — fail-open vers /odds.", e.code, sport_key)
+            return True
+        except Exception as e:
+            logger.warning("Échec pré-filtrage /events pour %s (%s) — fail-open vers /odds.", sport_key, e)
+            return True
+
     def fetch_odds_for_sport(
         self,
         sport_key: str,
         regions: str = "eu",
         markets: str = "h2h,totals",
         force_refresh: bool = False,
+        horizon_hours: int = 72,
+        prefilter_events: bool = True,
     ) -> List[MatchFixture]:
         """Fetches upcoming fixtures and odds for a specific sport/league."""
         if not self.api_key:
@@ -112,6 +166,25 @@ class TheOddsApiClient:
                         return self._parse_fixtures(cached_payload, sport_key)
                 except Exception as e:
                     logger.warning(f"Could not read SQLite odds cache for {sport_key}: {e}")
+
+        if prefilter_events and horizon_hours > 0:
+            if not self.has_upcoming_events(sport_key, horizon_hours=horizon_hours):
+                logger.info(
+                    "Aucun match prévu sur %s dans les %dh (/events gratuit) — appel /odds ignoré (0 crédit consommé).",
+                    sport_key,
+                    horizon_hours,
+                )
+                self._cache[cache_key] = (now, [])
+                if self.db is not None:
+                    try:
+                        self.db.set_cached_odds(
+                            cache_key=cache_key,
+                            payload=[],
+                            remaining_requests=None,
+                        )
+                    except Exception as e:
+                        logger.warning(f"Could not save empty SQLite odds cache for {sport_key}: {e}")
+                return []
 
         params = {
             "apiKey": self.api_key,

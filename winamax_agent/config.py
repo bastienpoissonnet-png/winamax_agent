@@ -99,6 +99,7 @@ class AgentConfig:
     discord_channel_ids: List[int] = field(default_factory=list)
     gemini_api_key: str = ""
     odds_cache_ttl_seconds: int = 7200
+    odds_horizon_hours: int = 72
     digest_hour: int = 10
     digest_minute: int = 0
     settlement_interval_hours: int = 2
@@ -214,6 +215,7 @@ class AgentConfig:
             discord_channel_ids=discord_channel_ids,
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
             odds_cache_ttl_seconds=int(os.getenv("ODDS_CACHE_TTL_SECONDS", "7200")),
+            odds_horizon_hours=int(os.getenv("ODDS_HORIZON_HOURS", "72")),
             digest_hour=int(os.getenv("DIGEST_HOUR", "10")),
             digest_minute=int(os.getenv("DIGEST_MINUTE", "0")),
             settlement_interval_hours=int(os.getenv("SETTLEMENT_INTERVAL_HOURS", "2")),

@@ -128,6 +128,7 @@ class WinamaxBettingAgent:
                     regions="eu",
                     markets=",".join(self.config.markets),
                     force_refresh=force_refresh,
+                    horizon_hours=getattr(self.config, "odds_horizon_hours", 72),
                 )
                 fixtures.extend(sport_fixtures)
                 logger.info(f"Loaded {len(sport_fixtures)} fixtures for {sport}")
