@@ -41,18 +41,21 @@ class TheOddsApiClient:
         self,
         api_key: str,
         preferred_bookmaker: str = "winamax",
-        cache_ttl_seconds: int = 1800,
+        cache_ttl_seconds: int = 7200,
+        db: Optional[Any] = None,
     ):
         self.api_key = api_key
         self.preferred_bookmaker = preferred_bookmaker.lower()
         self.cache_ttl = cache_ttl_seconds
-        self._cache: Dict[str, Tuple[float, Any]] = {}
+        self.db = db
+        self._cache: Dict[str, tuple[float, Any]] = {}
 
     def fetch_odds_for_sport(
         self,
         sport_key: str,
         regions: str = "eu",
         markets: str = "h2h,totals",
+        force_refresh: bool = False,
     ) -> List[MatchFixture]:
         """Fetches upcoming fixtures and odds for a specific sport/league."""
         if not self.api_key:
@@ -60,11 +63,22 @@ class TheOddsApiClient:
 
         cache_key = f"{sport_key}_{regions}_{markets}"
         now = time.time()
-        if cache_key in self._cache:
-            timestamp, data = self._cache[cache_key]
-            if now - timestamp < self.cache_ttl:
-                logger.info(f"Using cached odds for {sport_key}")
-                return self._parse_fixtures(data, sport_key)
+        if not force_refresh:
+            if cache_key in self._cache:
+                timestamp, data = self._cache[cache_key]
+                if now - timestamp < self.cache_ttl:
+                    logger.info(f"Using memory-cached odds for {sport_key}")
+                    return self._parse_fixtures(data, sport_key)
+
+            if self.db is not None:
+                try:
+                    cached_payload = self.db.get_cached_odds(cache_key, self.cache_ttl)
+                    if cached_payload is not None:
+                        self._cache[cache_key] = (now, cached_payload)
+                        logger.info(f"Using SQLite-cached odds for {sport_key}")
+                        return self._parse_fixtures(cached_payload, sport_key)
+                except Exception as e:
+                    logger.warning(f"Could not read SQLite odds cache for {sport_key}: {e}")
 
         params = {
             "apiKey": self.api_key,
@@ -91,6 +105,15 @@ class TheOddsApiClient:
                     logger.info(f"The Odds API quota remaining: {remaining_requests}")
                 payload = json.loads(response.read().decode("utf-8"))
                 self._cache[cache_key] = (now, payload)
+                if self.db is not None:
+                    try:
+                        self.db.set_cached_odds(
+                            cache_key=cache_key,
+                            payload=payload,
+                            remaining_requests=remaining_requests,
+                        )
+                    except Exception as e:
+                        logger.warning(f"Could not save SQLite odds cache for {sport_key}: {e}")
                 return self._parse_fixtures(payload, sport_key)
         except urllib.error.HTTPError as e:
             logger.error(f"HTTP Error {e.code} querying The Odds API: {e.reason}")

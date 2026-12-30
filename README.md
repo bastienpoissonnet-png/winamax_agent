@@ -45,221 +45,110 @@ $$\text{Mise brute} = f_{\text{Demi-Kelly}} \times \text{Bankroll}$$
 
 ```text
 winamax_agent/
-├── .github/
-│   └── workflows/
-│       └── daily_bet.yml           # Workflow GitHub Actions (10h00 UTC quotidien + Discord)
-├── pyproject.toml                  # Configuration du package
-├── requirements.txt                # Dépendances Python
+├── Dockerfile                      # Image python:3.11-slim, TZ=Europe/Paris, user non-root appuser
+├── docker-compose.yml              # Déploiement NAS UGREEN (volume nommé winamax_data:/app/data)
+├── .dockerignore
 ├── .env.example                    # Modèle des variables d'environnement
-├── Dockerfile                      # Conteneur pour exécution en production
-├── winamax-agent.service           # Service systemd pour serveur Linux/VPS
+├── pyproject.toml
+├── requirements.txt                # discord.py, google-genai, python-dotenv, requests, pytest
 ├── winamax_agent/
-│   ├── config.py                   # Gestionnaire de configuration (.env / CLI)
+│   ├── bot.py                      # Bot Discord 24/7 (slash commands, boutons persistants, tâches)
+│   ├── assistant.py                # Assistant Gemini (gemini-2.5-flash) avec tool-calling SQLite
+│   ├── database.py                 # Persistance SQLite thread-safe (/app/data/agent.db)
+│   ├── settlement.py               # Auto-règlement via Football-Data & FotMob (0 req Odds API)
+│   ├── config.py                   # Configuration (.env / CLI)
 │   ├── agent.py                    # Orchestrateur central du pipeline quantitatif
-│   ├── scheduler.py                # Planificateur périodique (boucle d'exécution)
+│   ├── scheduler.py                # Planificateur CLI optionnel
 │   ├── cli.py                      # Interface en ligne de commande
-│   ├── ingestion/
-│   │   ├── odds_client.py          # Client The Odds API (Winamax / EU)
-│   │   ├── fotmob_client.py        # Client FotMob (stats sans clé API & sélections nationales)
-│   │   ├── football_data_client.py # Client Football-Data.org (forme récente & résultats)
-│   │   ├── understat_client.py     # Scraper/extracteur Understat (xG/xGA réels par match)
-│   │   ├── name_normalizer.py      # Normalisation canonique des clubs inter-sources
-│   │   ├── stats_provider.py       # Agrégateur dynamique xG/forme & justifications
-│   │   └── mock_data.py            # Fixtures et cotes Winamax de simulation / hors-ligne
-│   ├── models/
-│   │   ├── margin.py               # Calcul d'overround et retrait de marge
-│   │   ├── poisson_xg.py           # Moteur Dixon-Coles / Poisson bivarié
-│   │   ├── value_bet.py            # Évaluation du Value Bet (Edge, EV)
-│   │   └── parlays.py              # Générateur de combinés intelligents & de secours
-│   ├── staking/
-│   │   └── kelly.py                # Kelly fractionnaire, Micro-Kelly & mise de secours
-│   └── reporting/
-│       ├── reporter.py             # Formateur console et structure du rapport (4 blocs)
-│       ├── discord_notifier.py     # Formateur d'Embed et expéditeur Webhook Discord
-│       └── exporters.py            # Exporteurs Markdown et JSON
-├── reports/                        # Dossier de sauvegarde des rapports quotidiens
-│   └── cache/                      # Cache local Understat, FotMob & Football-Data.org
-└── tests/                          # 41 tests unitaires et d'intégration validés
+│   ├── bankroll.py                 # Module legacy JSON (conservé pour compatibilité CLI/tests)
+│   ├── ingestion/                  # The Odds API (+ cache SQLite), FotMob, Football-Data, Understat
+│   ├── models/                     # Marge, Poisson/Dixon-Coles, Value Bet, Combinés
+│   ├── staking/                    # Kelly fractionnaire, Micro-Kelly & mise de secours
+│   └── reporting/                  # Formateurs console, embeds et exporteurs MD/JSON
+└── tests/                          # Tests unitaires et d'intégration
 ```
 
 ---
 
-## 🚀 3. Installation et Configuration
+## 🤖 3. Bot Discord & Assistant Gemini
 
-### Prérequis
-- Python 3.10+ (standard library autonome sans compilation requise).
+### Configuration du portail Discord
+1. Créer une application dédiée sur [discord.com/developers/applications](https://discord.com/developers/applications).
+2. Onglet **Bot** : copier le token (`DISCORD_TOKEN`) et activer **Message Content Intent**.
+3. Inviter le bot avec les scopes `bot` et `applications.commands`.
+4. Renseigner `DISCORD_CHANNEL_ID` (salon dédié : le bot ignore les autres salons).
 
-### Étape 1 : Cloner le dépôt et créer l'environnement virtuel
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
+### Slash Commands (synchronisées automatiquement au démarrage)
+| Commande | Description |
+| :--- | :--- |
+| `/analyse [force]` | Lance l'analyse complète (cache SQLite 2h par défaut ; `force=True` rafraîchit The Odds API) |
+| `/bankroll` | Solde, profit net, ROI, winrate, exposition en cours et quota The Odds API |
+| `/paris` | Liste des paris actuellement en cours (`pending`) |
+| `/historique [limite]` | Derniers paris enregistrés |
+| `/parier <match> <selection> <mise> <cote>` | Enregistre manuellement un pari libre |
+| `/resultat <bet_id> <win\|loss\|void> [note]` | Règlement manuel de secours |
+| `/reglement` | Force immédiatement une vérification des scores finaux |
 
-### Étape 2 : Configurer les clés d'API (`.env`)
-Copiez le modèle `.env.example` en `.env` :
+### Boutons persistants & Chat libre Gemini
+- Chaque carte jouable (**Match du Jour**, **Pari Simple**, **Combiné**, **Cote Osée**) dispose d'un bouton persistant **`✅ Pari pris`** (`discord.ui.DynamicItem`) qui survit aux redémarrages du conteneur et ouvre un **Modal pré-rempli** (mise Kelly + cote Winamax) avant insertion en SQLite.
+- Tout message libre dans le salon dédié est traité par **Gemini (`gemini-2.5-flash`)** avec accès en tool-calling à la bankroll, au dernier rapport, aux paris, à l'enregistrement/règlement et au lancement d'analyse.
+
+### Tâches automatiques 24/7 (`Europe/Paris`)
+- **Digest quotidien** : automatique à **10h00** (`DIGEST_HOUR` / `DIGEST_MINUTE`).
+- **Auto-règlement** : toutes les **2 heures** (`SETTLEMENT_INTERVAL_HOURS`) via **Football-Data.org** et **FotMob** (**0 requête The Odds API**). Les paris simples et combinés sont soldés dès que le score final est confirmé ; les paris dépassés (> 24h) non résolus déclenchent une alerte unique invitant à utiliser `/resultat`.
+
+---
+
+## ⚙️ 4. Configuration (`.env`)
+
 ```bash
 cp .env.example .env
 ```
-Éditez le fichier `.env` :
-```ini
-# Clé API The Odds API (Gratuit : 500 requêtes/mois sur https://the-odds-api.com)
-ODDS_API_KEY=votre_cle_the_odds_api_ici
 
-# Clé API Football-Data.org (Gratuit : https://www.football-data.org/client/register)
-FOOTBALL_DATA_API_KEY=votre_cle_football_data_ici
+Variables principales : `DISCORD_TOKEN`, `DISCORD_CHANNEL_ID`, `GEMINI_API_KEY`, `ODDS_API_KEY`, `FOOTBALL_DATA_API_KEY`, `TOTAL_BANKROLL`, `DB_PATH=/app/data/agent.db`, `OUTPUT_DIR=/app/data`, `ODDS_CACHE_TTL_SECONDS=7200`, `DIGEST_HOUR=10`, `DIGEST_MINUTE=0`, `SETTLEMENT_INTERVAL_HOURS=2`.
 
-BOOKMAKER=winamax
-COMPETITIONS=soccer_uefa_nations_league,soccer_france_ligue_one,soccer_epl,soccer_spain_la_liga,soccer_italy_serie_a,soccer_germany_bundesliga,soccer_uefa_champs_league,soccer_uefa_europa_league
-MARKETS=h2h,totals
-
-TOTAL_BANKROLL=500.0
-KELLY_FRACTION=0.50
-MIN_STAKE=1.0
-MAX_STAKE=20.0
-MIN_EV_THRESHOLD=0.005
-MIN_ODDS=1.50
-MAX_ODDS=3.00
-MIN_PROB_THRESHOLD=0.40
-MIN_PROB_LOW_ODDS=0.60
-
-PARLAY_MIN_PROB=0.60
-PARLAY_MIN_ODDS=1.80
-PARLAY_MAX_ODDS=4.00
-PARLAY_MAX_STAKE=15.0
-PARLAY_KELLY_FRACTION=0.35
-
-SCHEDULE_INTERVAL_HOURS=6
-SIMULATION_MODE=false
-```
-
-> **Note :** Si aucune clé API n'est renseignée, l'agent bascule automatiquement en mode **Simulation/Démonstration** avec des fixtures et cotes Winamax réalistes (Ligue des Nations, L1, PL, UCL) pour tester immédiatement le pipeline.
+> **Note :** Au premier démarrage sur une base SQLite vide, la bankroll est initialisée vierge depuis `TOTAL_BANKROLL` (sans importer l'ancien `reports/bankroll.json`).
 
 ---
 
-## 💻 4. Utilisation
+## 🐳 5. Déploiement 24/7 sur NAS UGREEN (UGOS Pro)
 
-### Exécution unique (Génération des rapports Section A et Section B)
+Dossier cible : `/volume1/docker/winamax_agent` (volume Docker nommé `winamax_data:/app/data`, utilisateur non-root `appuser`, `TZ=Europe/Paris`).
+
+### Premier déploiement
 ```bash
-python3 -m winamax_agent.cli --run-once
+ssh Bastien@100.90.178.48
+sudo mkdir -p /volume1/docker/winamax_agent && cd /volume1/docker/winamax_agent
+curl -L https://github.com/bastienpoissonnet-png/winamax_agent/archive/refs/heads/main.tar.gz | tar -xz --strip-components=1
+cp .env.example .env
+nano .env
+sudo docker compose up -d --build
+sudo docker compose logs -f
 ```
 
-### Mode Démonstration / Hors-ligne (sans consommer de quota d'API)
+### Mise à jour (sans écraser `.env` ni le volume SQLite `winamax_data`)
 ```bash
+cd /volume1/docker/winamax_agent
+cp .env /tmp/winamax_agent.env.bak
+curl -L https://github.com/bastienpoissonnet-png/winamax_agent/archive/refs/heads/main.tar.gz | tar -xz --strip-components=1
+cp /tmp/winamax_agent.env.bak .env && rm /tmp/winamax_agent.env.bak
+sudo docker compose up -d --build
+```
+
+---
+
+## 💻 6. Utilisation CLI & Tests
+
+```bash
+# Exécution CLI unique (mode simulation hors-ligne)
 python3 -m winamax_agent.cli --demo
+
+# Lancer le bot Discord localement
+python3 -m winamax_agent.bot
+
+# Tests unitaires et d'intégration
+PYTHONPATH=. python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-### Paramétrer la Bankroll et le seuil d'EV en ligne de commande
-```bash
-python3 -m winamax_agent.cli --bankroll 1000 --min-ev 0.005 --kelly-fraction 0.50
-```
-
-### Mode Planifié (Worker autonome toutes les 6 heures)
-```bash
-python3 -m winamax_agent.cli --schedule --interval-hours 6
-```
-
----
-
-## 📊 5. Format de Sortie Généré (`latest_report.md`)
-
-L'agent produit automatiquement deux fichiers dans `reports/` :
-1. `reports/latest_report.md` (Markdown structuré avec Section A et Section B).
-2. `reports/latest_report.json` (JSON structuré pour intégration bot Discord/Telegram/Webhook).
-
-### Structure du Rapport Quotidien :
-- **Section A : Meilleur Pari Simple (Sweet Spot [1.50, 3.00])**
-  * Événement, marché et cote Winamax.
-  * Probabilité sans marge, probabilité réelle estimée (Modèle Dixon-Coles xG + ancrage marché), Edge et EV.
-  * Mise Kelly 50% avec paliers de risque (10 € à 20 € max pour cotes 1.50-1.85, 10 € max pour 1.86-2.30, 5 € max pour 2.31-3.00).
-  * Justification analytique en 3 points : xG réels Understat, confrontations/tactique, forme récente Football-Data.org.
-- **Section B : Meilleur Combiné du Jour (2 à 3 matchs, Cote totale [1.80, 4.00])**
-  * Sélections sur matchs strictement distincts (indépendance statistique).
-  * Sélections sécurisées à haute probabilité individuelle ($P_{\text{modèle}} \ge 60\%$, ex: 1X, X2, Over 1.5).
-  * Cote combinée totale, probabilité combinée cumulée et EV combinée positive.
-  * Staking Kelly combiné fractionnaire plafonné strictement à 15.00 € max.
-  * Justification croisée de corrélation et indépendance statistique.
-- **Opportunités secondaires :** Paris simples et combinés alternatifs à espérance positive (EV > 0.5%).
-
----
-
-## 📲 6. Automatisation Cloud & Notifications Discord (Sans PC allumé)
-
-Pour exécuter l'agent chaque jour **gratuitement dans le cloud** et recevoir les recommandations directement sur votre smartphone via Discord (sans laisser de machine allumée), le projet intègre un workflow **GitHub Actions** (`.github/workflows/daily_bet.yml`).
-
-### 📌 Les 3 étapes de configuration :
-
-#### Étape 1 : Pousser le projet sur votre dépôt GitHub
-Si votre dépôt local n'est pas encore lié à votre compte GitHub (idéalement un dépôt privé pour sécuriser vos stratégies) :
-```bash
-git add .
-git commit -m "feat: agent decisionnel, notifications discord et github actions"
-git remote add origin https://github.com/<votre-utilisateur>/<votre-depot>.git
-git branch -M main
-git push -u origin main
-```
-
-#### Étape 2 : Configurer les Secrets GitHub du dépôt
-Rendez-vous sur l'interface GitHub de votre projet :
-1. Allez dans l'onglet **Settings** > **Secrets and variables** > **Actions**.
-2. Cliquez sur **New repository secret** et enregistrez les 3 variables suivantes :
-   * `ODDS_API_KEY` : Votre clé The Odds API (ex: `b9c8...`).
-   * `FOOTBALL_DATA_API_KEY` : Votre clé Football-Data.org.
-   * `DISCORD_WEBHOOK_URL` : L'URL du webhook de votre salon Discord privé *(dans Discord : Paramètres du salon > Intégrations > Webhooks > Nouveau webhook > Copier l'URL)*.
-
-> [!NOTE]
-> En cas d'absence de webhook, le moteur s'exécute normalement sans planter et génère les fichiers `reports/latest_report.md` et `reports/latest_report.json` téléchargeables dans les artefacts GitHub Actions.
-
-#### Étape 3 : Activer et Tester l'Exécution
-1. Rendez-vous dans l'onglet **Actions** de votre dépôt GitHub.
-2. Sélectionnez le workflow **Daily Winamax Value Betting Analysis**.
-3. Cliquez sur **Run workflow** pour lancer une première exécution manuelle immédiate.
-4. Le workflow s'exécutera désormais **automatiquement tous les jours à 10h00 UTC (12h00 heure de Paris)** et publiera l'Embed complet sur votre téléphone :
-   * 🟢 **Opportunités validées** ($EV > 0$) avec mise Kelly calculée.
-   * 🟡 **Choix de secours** avec alerte explicite et mise symbolique bridée à 1,00 €.
-
----
-
-## ⚙️ 7. Déploiements Alternatifs (VPS, Systemd, Docker, Cron Local)
-
-### Option A : Service Linux Systemd (Sur VPS personnel)
-1. Copier le fichier de service :
-```bash
-sudo cp winamax-agent.service /etc/systemd/system/
-```
-2. Activer et démarrer le démon :
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now winamax-agent.service
-```
-3. Suivre les logs en temps réel :
-```bash
-journalctl -u winamax-agent.service -f
-```
-
-### Option B : Tâche Cron Locale (ex: scan tous les jours à 12h00)
-```bash
-crontab -e
-```
-Ajouter la ligne suivante :
-```cron
-0 12 * * * /usr/bin/python3 -m winamax_agent.cli --run-once >> /home/bastien/winamax_agent/reports/cron.log 2>&1
-```
-
-### Option C : Conteneur Docker
-```bash
-docker build -t winamax-agent .
-docker run -d --name winamax-worker --env-file .env -v $(pwd)/reports:/app/reports winamax-agent
-```
-
----
-
-## 🧪 8. Tests Unitaires & Intégration
-
-L'ensemble de la suite de **41 tests unitaires et d'intégration** valide l'intégralité du pipeline mathématique, des intégrations d'API, de la génération d'Embed Discord et des modes de secours :
-```bash
-python3 -m unittest discover -s tests -p "test_*.py"
-```
-Résultat : **41 tests validés avec succès (OK)**.
 
 

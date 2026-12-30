@@ -1,17 +1,24 @@
 FROM python:3.11-slim
 
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TZ=Europe/Paris
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tzdata ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /usr/sbin/nologin appuser
+
 WORKDIR /app
 
-# Set non-interactive and unbuffered python
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt || true
+COPY pyproject.toml ./
+COPY winamax_agent ./winamax_agent
 
-COPY . .
+RUN mkdir -p /app/data/cache && chown -R appuser:appuser /app/data
 
-# Run scheduled agent every 6 hours by default
-ENTRYPOINT ["python3", "-m", "winamax_agent.cli"]
-CMD ["--schedule", "--interval-hours", "6"]
+USER appuser
 
+CMD ["python", "-m", "winamax_agent.bot"]

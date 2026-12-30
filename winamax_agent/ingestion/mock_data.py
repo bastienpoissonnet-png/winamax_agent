@@ -1,8 +1,14 @@
 """Realistic fixture and odds simulation data for testing and offline runs."""
 
 from __future__ import annotations
+from datetime import datetime, timedelta, timezone
 from typing import List
 from winamax_agent.ingestion.odds_client import MatchFixture, MarketOdds
+
+
+def _mock_kickoff(days_ahead: int, hour: int, minute: int) -> str:
+    base = datetime.now(timezone.utc) + timedelta(days=days_ahead)
+    return base.replace(hour=hour, minute=minute, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def get_mock_fixtures() -> List[MatchFixture]:
@@ -13,7 +19,7 @@ def get_mock_fixtures() -> List[MatchFixture]:
             id="mock_unl_fra_ita",
             sport_key="soccer_uefa_nations_league",
             competition_name="UEFA Nations League",
-            commence_time="2026-10-06T20:45:00Z",
+            commence_time=_mock_kickoff(0, 20, 45),
             home_team="France",
             away_team="Italie",
             winamax_odds={
@@ -46,7 +52,7 @@ def get_mock_fixtures() -> List[MatchFixture]:
             id="mock_unl_esp_den",
             sport_key="soccer_uefa_nations_league",
             competition_name="UEFA Nations League",
-            commence_time="2026-10-07T20:45:00Z",
+            commence_time=_mock_kickoff(1, 20, 45),
             home_team="Espagne",
             away_team="Danemark",
             winamax_odds={
@@ -79,7 +85,7 @@ def get_mock_fixtures() -> List[MatchFixture]:
             id="mock_unl_bel_isr",
             sport_key="soccer_uefa_nations_league",
             competition_name="UEFA Nations League",
-            commence_time="2026-10-06T20:45:00Z",
+            commence_time=_mock_kickoff(0, 20, 45),
             home_team="Belgique",
             away_team="Israël",
             winamax_odds={
@@ -112,7 +118,7 @@ def get_mock_fixtures() -> List[MatchFixture]:
             id="mock_pl_ars_che",
             sport_key="soccer_epl",
             competition_name="Premier League",
-            commence_time="2026-10-07T17:30:00Z",
+            commence_time=_mock_kickoff(1, 17, 30),
             home_team="Arsenal",
             away_team="Chelsea",
             winamax_odds={
@@ -145,7 +151,7 @@ def get_mock_fixtures() -> List[MatchFixture]:
             id="mock_l1_om_ol",
             sport_key="soccer_france_ligue_one",
             competition_name="Ligue 1 McDonald's",
-            commence_time="2026-10-06T20:45:00Z",
+            commence_time=_mock_kickoff(0, 20, 45),
             home_team="Marseille",
             away_team="Lyon",
             winamax_odds={
@@ -178,7 +184,7 @@ def get_mock_fixtures() -> List[MatchFixture]:
             id="mock_l1_psg_nice",
             sport_key="soccer_france_ligue_one",
             competition_name="Ligue 1 McDonald's",
-            commence_time="2026-10-06T20:45:00Z",
+            commence_time=_mock_kickoff(0, 20, 45),
             home_team="Paris Saint Germain",
             away_team="Nice",
             winamax_odds={
@@ -211,7 +217,7 @@ def get_mock_fixtures() -> List[MatchFixture]:
             id="mock_ucl_rma_bay",
             sport_key="soccer_uefa_champs_league",
             competition_name="UEFA Champions League",
-            commence_time="2026-10-08T21:00:00Z",
+            commence_time=_mock_kickoff(2, 21, 0),
             home_team="Real Madrid",
             away_team="Bayern Munich",
             winamax_odds={
@@ -244,7 +250,7 @@ def get_mock_fixtures() -> List[MatchFixture]:
             id="mock_cup_psg_lemans",
             sport_key="soccer_france_ligue_one",
             competition_name="Coupe de France",
-            commence_time="2026-10-09T21:00:00Z",
+            commence_time=_mock_kickoff(3, 21, 0),
             home_team="Paris Saint Germain",
             away_team="Le Mans FC",
             winamax_odds={
@@ -270,7 +276,7 @@ def get_mock_fixtures() -> List[MatchFixture]:
             id="mock_l2_pfc_rod",
             sport_key="soccer_france_ligue_two",
             competition_name="Ligue 2 BKT",
-            commence_time="2026-10-10T19:00:00Z",
+            commence_time=_mock_kickoff(4, 19, 0),
             home_team="Paris FC",
             away_team="Rodez",
             winamax_odds={

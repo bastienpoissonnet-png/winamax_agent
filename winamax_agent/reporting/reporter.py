@@ -31,6 +31,9 @@ class BetRecommendation:
     is_fallback: bool = False
     status_badge: str = "🟢 OPPORTUNITÉ VALIDÉE (EV > 0)"
     warning_message: str = ""
+    home_team: str = ""
+    away_team: str = ""
+    selection_key: str = ""
 
     def __post_init__(self):
         if self.is_fallback:

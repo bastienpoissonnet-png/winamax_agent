@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 
 def _load_env_file(filepath: Path | str = ".env") -> None:
@@ -91,6 +91,16 @@ class AgentConfig:
     schedule_interval_hours: int = 6
     simulation_mode: bool = False
     output_dir: Path = field(default_factory=lambda: Path("reports"))
+    # Bot Discord, Gemini & Persistance SQLite
+    db_path: Path = field(default_factory=lambda: Path("data/agent.db"))
+    discord_token: str = ""
+    discord_channel_id: Optional[int] = None
+    discord_channel_ids: List[int] = field(default_factory=list)
+    gemini_api_key: str = ""
+    odds_cache_ttl_seconds: int = 7200
+    digest_hour: int = 10
+    digest_minute: int = 0
+    settlement_interval_hours: int = 2
 
     @classmethod
     def from_env(cls, env_path: str = ".env") -> AgentConfig:
@@ -126,14 +136,40 @@ class AgentConfig:
         if not api_key or api_key == "votre_cle_api_ici":
             simulation_mode = True
 
-        bankroll_file = Path(os.getenv("BANKROLL_FILE", "reports/bankroll.json"))
         default_env_bankroll = float(os.getenv("TOTAL_BANKROLL", "50.0"))
-        try:
-            from winamax_agent.bankroll import load_or_init_bankroll
-            b_data = load_or_init_bankroll(filepath=bankroll_file, default_initial=default_env_bankroll)
-            active_bankroll = float(b_data.get("current_bankroll", default_env_bankroll))
-        except Exception:
-            active_bankroll = default_env_bankroll
+        bankroll_file_env = os.getenv("BANKROLL_FILE", "").strip()
+        bankroll_file = Path(bankroll_file_env) if bankroll_file_env else Path("reports/bankroll.json")
+
+        from winamax_agent.database import WinamaxDB, resolve_default_db_path
+
+        db_path = Path(os.getenv("DB_PATH", "").strip()) if os.getenv("DB_PATH", "").strip() else resolve_default_db_path()
+        use_legacy_json = bool(bankroll_file_env) and os.getenv("USE_SQLITE", "").lower() not in ("true", "1", "yes")
+
+        if use_legacy_json:
+            try:
+                from winamax_agent.bankroll import load_or_init_bankroll
+                b_data = load_or_init_bankroll(filepath=bankroll_file, default_initial=default_env_bankroll)
+                active_bankroll = float(b_data.get("current_bankroll", default_env_bankroll))
+            except Exception:
+                active_bankroll = default_env_bankroll
+        else:
+            try:
+                db = WinamaxDB(db_path=db_path, default_initial_bankroll=default_env_bankroll)
+                active_bankroll = float(db.get_bankroll()["current_bankroll"])
+            except Exception:
+                active_bankroll = default_env_bankroll
+
+        raw_cid = os.getenv("DISCORD_CHANNEL_ID", "").strip()
+        discord_channel_id = int(raw_cid) if raw_cid.isdigit() else None
+        discord_channel_ids: List[int] = []
+        if discord_channel_id is not None:
+            discord_channel_ids.append(discord_channel_id)
+        for token in os.getenv("DISCORD_CHANNEL_IDS", "").split(","):
+            token = token.strip()
+            if token.isdigit():
+                val = int(token)
+                if val not in discord_channel_ids:
+                    discord_channel_ids.append(val)
 
         return cls(
             odds_api_key=api_key,
@@ -168,5 +204,14 @@ class AgentConfig:
             schedule_interval_hours=int(os.getenv("SCHEDULE_INTERVAL_HOURS", "6")),
             simulation_mode=simulation_mode,
             output_dir=Path(os.getenv("OUTPUT_DIR", "reports")),
+            db_path=db_path,
+            discord_token=os.getenv("DISCORD_TOKEN", "").strip(),
+            discord_channel_id=discord_channel_id,
+            discord_channel_ids=discord_channel_ids,
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            odds_cache_ttl_seconds=int(os.getenv("ODDS_CACHE_TTL_SECONDS", "7200")),
+            digest_hour=int(os.getenv("DIGEST_HOUR", "10")),
+            digest_minute=int(os.getenv("DIGEST_MINUTE", "0")),
+            settlement_interval_hours=int(os.getenv("SETTLEMENT_INTERVAL_HOURS", "2")),
         )
 

@@ -39,3 +39,9 @@ htmlcov/
 # Logs & Temporary reports
 *.log
 
+# SQLite & Local data
+data/
+*.db
+*.db-wal
+*.db-shm
+

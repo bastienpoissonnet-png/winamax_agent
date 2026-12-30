@@ -24,8 +24,9 @@ logger = logging.getLogger(__name__)
 class WinamaxBettingAgent:
     """Autonomous quantitative decision agent for football betting on Winamax."""
 
-    def __init__(self, config: AgentConfig):
+    def __init__(self, config: AgentConfig, db=None):
         self.config = config
+        self.db = db
         cache_dir = self.config.output_dir / "cache"
         fotmob_cl = FotmobClient(cache_dir=cache_dir)
         fb_client = FootballDataClient(
@@ -45,29 +46,44 @@ class WinamaxBettingAgent:
             self.odds_client = TheOddsApiClient(
                 api_key=self.config.odds_api_key,
                 preferred_bookmaker=self.config.bookmaker,
+                cache_ttl_seconds=getattr(self.config, "odds_cache_ttl_seconds", 7200),
+                db=self.db,
             )
 
-        # Lecture prioritaire de la bankroll active depuis reports/bankroll.json
-        from pathlib import Path
-        bankroll_path = Path("reports/bankroll.json")
-        if hasattr(self.config, "bankroll_file") and self.config.bankroll_file:
-            bankroll_path = Path(self.config.bankroll_file)
-        elif hasattr(self.config, "output_dir") and (self.config.output_dir / "bankroll.json").exists():
-            bankroll_path = self.config.output_dir / "bankroll.json"
+        if self.db is not None:
+            try:
+                b_data = self.db.get_bankroll()
+                self.config.total_bankroll = float(b_data.get("current_bankroll", self.config.total_bankroll))
+                self.bankroll_data = b_data
+            except Exception as e:
+                logger.warning(f"Impossible de charger la bankroll SQLite: {e}")
+                self.bankroll_data = {
+                    "initial_bankroll": self.config.total_bankroll,
+                    "current_bankroll": self.config.total_bankroll,
+                    "total_profit": 0.0,
+                }
+        else:
+            # Mode legacy / tests sans SQLite injecté
+            from pathlib import Path
+            bankroll_path = Path("reports/bankroll.json")
+            if hasattr(self.config, "bankroll_file") and self.config.bankroll_file:
+                bankroll_path = Path(self.config.bankroll_file)
+            elif hasattr(self.config, "output_dir") and (self.config.output_dir / "bankroll.json").exists():
+                bankroll_path = self.config.output_dir / "bankroll.json"
 
-        try:
-            from winamax_agent.bankroll import load_or_init_bankroll
-            b_data = load_or_init_bankroll(filepath=bankroll_path, default_initial=self.config.total_bankroll)
-            self.config.total_bankroll = float(b_data.get("current_bankroll", self.config.total_bankroll))
-            self.bankroll_data = b_data
-        except Exception as e:
-            logger.warning(f"Impossible de charger bankroll.json: {e}")
-            self.bankroll_data = {
-                "initial_bankroll": self.config.total_bankroll,
-                "current_bankroll": self.config.total_bankroll,
-                "total_profit": 0.0,
-                "history": [],
-            }
+            try:
+                from winamax_agent.bankroll import load_or_init_bankroll
+                b_data = load_or_init_bankroll(filepath=bankroll_path, default_initial=self.config.total_bankroll)
+                self.config.total_bankroll = float(b_data.get("current_bankroll", self.config.total_bankroll))
+                self.bankroll_data = b_data
+            except Exception as e:
+                logger.warning(f"Impossible de charger bankroll.json: {e}")
+                self.bankroll_data = {
+                    "initial_bankroll": self.config.total_bankroll,
+                    "current_bankroll": self.config.total_bankroll,
+                    "total_profit": 0.0,
+                    "history": [],
+                }
 
     def notify_discord(self, report: DailyReport) -> bool:
         """Sends daily report to Discord webhook if configured."""
@@ -98,7 +114,7 @@ class WinamaxBettingAgent:
 
         return True
 
-    def fetch_fixtures(self) -> List[MatchFixture]:
+    def fetch_fixtures(self, force_refresh: bool = False) -> List[MatchFixture]:
         """Fetches upcoming fixtures from The Odds API or mock simulation source."""
         if self.config.simulation_mode or not self.odds_client:
             logger.info("Running in SIMULATION / DEMO mode with realistic fixtures.")
@@ -111,6 +127,7 @@ class WinamaxBettingAgent:
                     sport_key=sport,
                     regions="eu",
                     markets=",".join(self.config.markets),
+                    force_refresh=force_refresh,
                 )
                 fixtures.extend(sport_fixtures)
                 logger.info(f"Loaded {len(sport_fixtures)} fixtures for {sport}")
@@ -351,10 +368,18 @@ class WinamaxBettingAgent:
 
         return opportunities
 
-    def run_daily_analysis(self) -> DailyReport:
+    def run_daily_analysis(self, force_refresh: bool = False) -> DailyReport:
         """Executes full decision-support pipeline and produces structured report."""
+        if self.db is not None:
+            try:
+                b_data = self.db.get_bankroll()
+                self.config.total_bankroll = float(b_data["current_bankroll"])
+                self.bankroll_data = b_data
+            except Exception as e:
+                logger.warning(f"Impossible de rafraîchir la bankroll SQLite: {e}")
+
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        fixtures = self.fetch_fixtures()
+        fixtures = self.fetch_fixtures(force_refresh=force_refresh)
 
         all_opps: List[ValueOpportunity] = []
 
@@ -456,6 +481,9 @@ class WinamaxBettingAgent:
                 point_2_h2h_tactics=context.h2h_tactical_justification,
                 point_3_context_form=context.team_context_justification,
                 pitch_dynamic=context.pitch_dynamic,
+                home_team=opp.home_team,
+                away_team=opp.away_team,
+                selection_key=opp.selection_key,
             )
             recommendations.append(rec)
 
@@ -561,6 +589,9 @@ class WinamaxBettingAgent:
                         is_fallback=True,
                         status_badge="🟡 CHOIX DE SECOURS (SOUS-OPTIMAL / RECOMMANDATION PAR DÉFAUT)",
                         warning_message=warning,
+                        home_team=best_today_fb.home_team,
+                        away_team=best_today_fb.away_team,
+                        selection_key=best_today_fb.selection_key,
                     )
 
         # -------------------------------------------------------------
@@ -644,6 +675,9 @@ class WinamaxBettingAgent:
                         is_fallback=False,
                         status_badge="🟢 OPPORTUNITÉ VALIDÉE (EV > 0)",
                         warning_message="",
+                        home_team=best_ev_opp.home_team,
+                        away_team=best_ev_opp.away_team,
+                        selection_key=best_ev_opp.selection_key,
                     )
 
         # Collecter les autres opportunités distinctes validées (EV > 0)
@@ -725,6 +759,9 @@ class WinamaxBettingAgent:
                 is_fallback=True,
                 status_badge="🟡 CHOIX DE SECOURS (SOUS-OPTIMAL / RECOMMANDATION PAR DÉFAUT)",
                 warning_message=warning,
+                home_team=best_simple_fb.home_team,
+                away_team=best_simple_fb.away_team,
+                selection_key=best_simple_fb.selection_key,
             )
 
         # -------------------------------------------------------------
@@ -749,6 +786,9 @@ class WinamaxBettingAgent:
                         odds=opp.odds,
                         model_true_prob=opp.model_true_prob,
                         fair_prob=opp.fair_bookmaker_prob,
+                        home_team=opp.home_team,
+                        away_team=opp.away_team,
+                        selection_key=opp.selection_key,
                     )
                 )
 
@@ -791,6 +831,9 @@ class WinamaxBettingAgent:
                         odds=opp.odds,
                         model_true_prob=opp.model_true_prob,
                         fair_prob=opp.fair_bookmaker_prob,
+                        home_team=opp.home_team,
+                        away_team=opp.away_team,
+                        selection_key=opp.selection_key,
                     )
                 )
             top_parlay = find_fallback_parlay(broader_legs, fallback_stake=self.config.fallback_stake)
@@ -872,6 +915,9 @@ class WinamaxBettingAgent:
                 point_2_h2h_tactics=context.h2h_tactical_justification,
                 point_3_context_form=context.team_context_justification,
                 pitch_dynamic=context.pitch_dynamic,
+                home_team=best_ls.home_team,
+                away_team=best_ls.away_team,
+                selection_key=best_ls.selection_key,
             )
         elif all_opps:
             # Mode de secours Section 4 : strictement comprise entre 4.00 et 10.00
@@ -932,6 +978,9 @@ class WinamaxBettingAgent:
                     is_fallback=True,
                     status_badge="🟡 CHOIX DE SECOURS (SOUS-OPTIMAL / RECOMMANDATION PAR DÉFAUT)",
                     warning_message=warning,
+                    home_team=best_high_fb.home_team,
+                    away_team=best_high_fb.away_team,
+                    selection_key=best_high_fb.selection_key,
                 )
 
         return DailyReport(

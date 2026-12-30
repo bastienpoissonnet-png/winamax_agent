@@ -18,6 +18,9 @@ class ParlayLeg:
     odds: float
     model_true_prob: float
     fair_prob: float
+    home_team: str = ""
+    away_team: str = ""
+    selection_key: str = ""
 
     @property
     def prob_pct(self) -> float:
