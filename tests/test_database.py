@@ -217,6 +217,65 @@ class TestWinamaxDatabase(unittest.TestCase):
             self.assertEqual(cfg.digest_hour, 11)
             self.assertEqual(cfg.digest_minute, 30)
 
+    def test_agent_decisions_journal_and_stats(self):
+        # Record a NO BET decision
+        nb = self.db.save_agent_decision(
+            run_id=None,
+            decision_type="no_bet",
+            status="no_bet",
+            rationale="Pas d'EV >= +2%",
+            decided_by="hard_rule",
+        )
+        self.assertEqual(nb["status"], "no_bet")
+
+        # Record a bet decision, then place it
+        rec_id = self.db.add_recommendation(
+            run_id=None,
+            section="single",
+            match_title="Arsenal vs Chelsea",
+            selection_label="Victoire Arsenal (1)",
+            odds=1.80,
+            recommended_stake=4.0,
+            ev_pct=4.5,
+            model_prob_pct=58.0,
+        )
+        dec = self.db.save_agent_decision(
+            run_id=None,
+            recommendation_id=rec_id,
+            decision_type="bet",
+            status="pending_confirm",
+            section="single",
+            match_title="Arsenal vs Chelsea",
+            selection_label="Victoire Arsenal (1)",
+            odds=1.80,
+            ev_pct=4.5,
+            kelly_stake=4.0,
+            decided_stake=3.0,
+            confidence_factor=0.75,
+            rationale="Solide à domicile",
+        )
+        bet = self.db.record_bet(
+            "Arsenal vs Chelsea", "Victoire Arsenal (1)", stake=3.0, odds=1.80, source="agent_decision"
+        )
+        placed = self.db.mark_agent_decision_placed(dec["id"], bet["id"])
+        self.assertEqual(placed["status"], "placed")
+        self.assertEqual(placed["bet_id"], bet["id"])
+
+        # Already placed cannot be skipped
+        with self.assertRaises(ValueError):
+            self.db.mark_agent_decision_skipped(dec["id"])
+
+        # Settle agent bet as win and compare vs a radar bet loss
+        self.db.settle_bet(bet["id"], "win")
+        r_bet = self.db.record_bet("OM vs OL", "1", stake=2.0, odds=2.0, source="discord_button")
+        self.db.settle_bet(r_bet["id"], "loss")
+
+        stats = self.db.get_agent_performance_stats()
+        self.assertEqual(stats["no_bet_count"], 1)
+        self.assertEqual(stats["placed_count"], 1)
+        self.assertEqual(stats["agent"]["profit"], 2.4)
+        self.assertEqual(stats["radar"]["profit"], -2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

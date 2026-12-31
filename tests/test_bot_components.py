@@ -7,11 +7,15 @@ from pathlib import Path
 try:
     from winamax_agent.bot import (
         WinamaxDiscordBot,
+        build_agent_decision_specs,
         build_bankroll_embed,
         build_bets_embed,
+        build_compact_radar_embed,
+        build_decisions_embed,
         build_report_card_specs,
         build_settlement_embed,
         compute_real_ev_pct,
+        reconstruct_daily_report,
         split_discord_message,
     )
     HAS_DISCORD = True
@@ -85,7 +89,7 @@ class TestBotComponents(unittest.TestCase):
         self.assertFalse(bot.is_allowed_channel(None))
 
         cmd_names = {cmd.name for cmd in bot.tree.get_commands()}
-        expected = {"analyse", "bankroll", "paris", "historique", "parier", "resultat", "reglement"}
+        expected = {"analyse", "bankroll", "decisions", "paris", "historique", "parier", "resultat", "reglement"}
         self.assertTrue(expected.issubset(cmd_names))
 
     def test_compute_real_ev_pct_and_bookmaker_label(self):
@@ -116,11 +120,37 @@ class TestBotComponents(unittest.TestCase):
         self.assertIn("10.00 € en cours", header_desc)
         self.assertIn("Total : 50.00 €", header_desc)
 
-        bk_embed = build_bankroll_embed(bk, self.db.get_odds_quota_info())
+        bk_embed = build_bankroll_embed(bk, self.db.get_odds_quota_info(), agent_stats=self.db.get_agent_performance_stats())
         fields = {f.name: f.value for f in bk_embed.fields}
         self.assertIn("40.00 €", fields["Solde dispo (cash)"])
         self.assertIn("10.00 €", fields["En cours"])
         self.assertIn("50.00 €", fields["Capital total"])
+        self.assertIn("🤖 Agent Autonome vs 📊 Radar", fields)
+
+    def test_agent_decision_cards_compact_radar_and_reconstruction(self):
+        from winamax_agent.portfolio_manager import AutonomousPortfolioManager
+
+        agent = WinamaxBettingAgent(config=self.config, db=self.db)
+        report = agent.run_daily_analysis()
+        run_id, rec_ids = self.db.save_analysis_run(report)
+
+        pm = AutonomousPortfolioManager(self.db, self.config)
+        decision = pm.decide_and_record(report, run_id, rec_ids)
+        d_specs = build_agent_decision_specs(decision)
+        self.assertGreaterEqual(len(d_specs), 1)
+
+        radar = build_compact_radar_embed(report)
+        self.assertIn("Radar", radar["title"])
+
+        run_row = self.db.get_analysis_run(run_id)
+        rebuilt = reconstruct_daily_report(run_row["report"])
+        self.assertEqual(rebuilt.total_matches_analyzed, report.total_matches_analyzed)
+        all_recs = self.db.get_run_recommendations(run_id)
+        for sec, r_id in rec_ids.items():
+            self.assertEqual(all_recs.get(sec), r_id)
+
+        dec_embed = build_decisions_embed(self.db.list_agent_decisions())
+        self.assertIn("Journal des décisions", dec_embed.title)
 
 
 if __name__ == "__main__":

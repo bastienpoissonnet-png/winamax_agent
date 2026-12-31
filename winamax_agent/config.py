@@ -103,6 +103,15 @@ class AgentConfig:
     digest_hour: int = 10
     digest_minute: int = 0
     settlement_interval_hours: int = 2
+    # Mode Agent Autonome (expérience 50 €)
+    agent_min_ev: float = 0.02
+    agent_max_bets_per_day: int = 2
+    agent_max_single_pct: float = 0.12
+    agent_max_parlay_pct: float = 0.10
+    agent_max_longshot_pct: float = 0.05
+    agent_max_exposure_pct: float = 0.35
+    agent_survival_threshold: float = 15.0
+    agent_survival_exposure_pct: float = 0.25
 
     @classmethod
     def from_env(cls, env_path: str = ".env") -> AgentConfig:
@@ -219,5 +228,13 @@ class AgentConfig:
             digest_hour=int(os.getenv("DIGEST_HOUR", "10")),
             digest_minute=int(os.getenv("DIGEST_MINUTE", "0")),
             settlement_interval_hours=int(os.getenv("SETTLEMENT_INTERVAL_HOURS", "2")),
+            agent_min_ev=float(os.getenv("AGENT_MIN_EV", "0.02")),
+            agent_max_bets_per_day=int(os.getenv("AGENT_MAX_BETS_PER_DAY", "2")),
+            agent_max_single_pct=float(os.getenv("AGENT_MAX_SINGLE_PCT", "0.12")),
+            agent_max_parlay_pct=float(os.getenv("AGENT_MAX_PARLAY_PCT", "0.10")),
+            agent_max_longshot_pct=float(os.getenv("AGENT_MAX_LONGSHOT_PCT", "0.05")),
+            agent_max_exposure_pct=float(os.getenv("AGENT_MAX_EXPOSURE_PCT", "0.35")),
+            agent_survival_threshold=float(os.getenv("AGENT_SURVIVAL_THRESHOLD", "15.0")),
+            agent_survival_exposure_pct=float(os.getenv("AGENT_SURVIVAL_EXPOSURE_PCT", "0.25")),
         )
 

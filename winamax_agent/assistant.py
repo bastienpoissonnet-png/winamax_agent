@@ -37,7 +37,9 @@ class AssistantReply:
 
     text: str
     generated_report: Optional[Any] = None
+    run_id: Optional[int] = None
     rec_ids: Optional[Dict[str, int]] = None
+    portfolio_decision: Optional[Any] = None
 
 
 class WinamaxAssistant:
@@ -50,9 +52,11 @@ class WinamaxAssistant:
         api_key: Optional[str] = None,
         client: Optional[Any] = None,
         history_size: int = 10,
+        portfolio_manager_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.db = db
         self.agent_factory = agent_factory
+        self.portfolio_manager_factory = portfolio_manager_factory
         self.api_key = (api_key or "").strip()
         self._client = client
         self._history: Dict[int, Deque[Tuple[str, str]]] = {}
@@ -149,14 +153,27 @@ class WinamaxAssistant:
         except Exception as e:
             return {"error": str(e)}
 
+    def get_agent_decisions(self, limit: int = 10) -> Dict[str, Any]:
+        """Retourne le journal des décisions autonomes de l'Agent et les stats Agent vs Radar."""
+        return {
+            "stats": self.db.get_agent_performance_stats(),
+            "decisions": self.db.list_agent_decisions(limit=limit),
+        }
+
     def run_analysis_tool(self, force_refresh: bool = False) -> Dict[str, Any]:
         """Lance une analyse complète Winamax et sauvegarde le rapport en SQLite."""
         try:
             agent = self.agent_factory()
             report = agent.run_daily_analysis(force_refresh=bool(force_refresh))
             run_id, rec_ids = self.db.save_analysis_run(report)
+            portfolio_decision = None
+            if self.portfolio_manager_factory is not None:
+                pm = self.portfolio_manager_factory()
+                portfolio_decision = pm.decide_and_record(report=report, run_id=run_id, rec_ids=rec_ids)
             self._pending_report = report
+            self._pending_run_id = run_id
             self._pending_rec_ids = rec_ids
+            self._pending_portfolio_decision = portfolio_decision
             return {
                 "status": "completed",
                 "run_id": run_id,
@@ -164,6 +181,17 @@ class WinamaxAssistant:
                 "markets_analyzed": report.total_markets_analyzed,
                 "positive_ev_count": report.positive_ev_count,
                 "rec_ids": rec_ids,
+                "agent_decision": (
+                    {
+                        "action": portfolio_decision.action,
+                        "decided_by": portfolio_decision.decided_by,
+                        "survival_mode": portfolio_decision.survival_mode,
+                        "summary_rationale": portfolio_decision.summary_rationale,
+                        "picks_count": len(portfolio_decision.picks),
+                    }
+                    if portfolio_decision is not None
+                    else None
+                ),
                 "match_of_the_day": (
                     {
                         "match": report.match_of_the_day.match_title,
@@ -224,6 +252,7 @@ class WinamaxAssistant:
             "record_bet_tool": self.record_bet_tool,
             "settle_bet_tool": self.settle_bet_tool,
             "run_analysis_tool": self.run_analysis_tool,
+            "get_agent_decisions": self.get_agent_decisions,
         }
         fn = handlers.get(name)
         if fn is None:
@@ -245,6 +274,19 @@ class WinamaxAssistant:
                     types_module.FunctionDeclaration(
                         name="get_latest_report",
                         description="Retourne le dernier rapport d'analyse enregistré (4 sections, cotes, EV, probabilités, justifications xG/H2H/forme).",
+                    ),
+                    types_module.FunctionDeclaration(
+                        name="get_agent_decisions",
+                        description="Retourne le journal des décisions autonomes de l'Agent (PRIS / IGNORÉ / NO BET) et la comparaison de performance Agent vs Radar.",
+                        parameters=types_module.Schema(
+                            type="OBJECT",
+                            properties={
+                                "limit": types_module.Schema(
+                                    type="INTEGER",
+                                    description="Nombre maximum de décisions à retourner (1 à 100).",
+                                ),
+                            },
+                        ),
                     ),
                     types_module.FunctionDeclaration(
                         name="list_bets",
@@ -330,7 +372,9 @@ class WinamaxAssistant:
 
     def _chat_locked(self, channel_id: int, user_message: str) -> AssistantReply:
         self._pending_report = None
+        self._pending_run_id = None
         self._pending_rec_ids = None
+        self._pending_portfolio_decision = None
 
         try:
             from google.genai import types
@@ -390,7 +434,9 @@ class WinamaxAssistant:
             return AssistantReply(
                 text=final_text,
                 generated_report=self._pending_report,
+                run_id=self._pending_run_id,
                 rec_ids=self._pending_rec_ids,
+                portfolio_decision=self._pending_portfolio_decision,
             )
         except Exception as e:
             logger.error("Erreur Gemini chat: %s", e, exc_info=True)

@@ -399,12 +399,15 @@ class WinamaxBettingAgent:
 
     def run_daily_analysis(self, force_refresh: bool = False) -> DailyReport:
         """Executes full decision-support pipeline and produces structured report."""
+        survival_mode = False
         if self.db is not None:
             try:
                 b_data = self.db.get_bankroll()
                 avail = float(b_data.get("available_bankroll", b_data["current_bankroll"]))
+                current_cap = float(b_data.get("current_bankroll", avail))
                 self.config.total_bankroll = avail
                 self.bankroll_data = b_data
+                survival_mode = current_cap < self.config.agent_survival_threshold
             except Exception as e:
                 logger.warning(f"Impossible de rafraîchir la bankroll SQLite: {e}")
 
@@ -421,7 +424,7 @@ class WinamaxBettingAgent:
         # Filter strictly for valid Value Bets that passed all risk filters
         value_opps = [o for o in all_opps if o.is_value and o.ev > self.config.min_ev_threshold]
 
-        # Calculate Kelly stakes for value opportunities with risk-adjusted tiers
+        # Calculate Kelly stakes for value opportunities (proportionnel % de bankroll)
         for opp in value_opps:
             kelly_res = calculate_kelly_stake(
                 true_prob=opp.model_true_prob,
@@ -432,6 +435,10 @@ class WinamaxBettingAgent:
                 max_odds=self.config.max_odds,
                 min_prob_threshold=self.config.min_prob_threshold,
                 min_prob_low_odds=self.config.min_prob_low_odds,
+                max_bankroll_pct=self.config.agent_max_single_pct,
+                min_stake=self.config.min_stake,
+                max_stake_eur=self.config.max_stake,
+                survival_mode=survival_mode,
             )
             opp.recommended_stake = kelly_res.final_stake_eur
 
@@ -490,6 +497,10 @@ class WinamaxBettingAgent:
                 max_odds=self.config.max_odds,
                 min_prob_threshold=self.config.min_prob_threshold,
                 min_prob_low_odds=self.config.min_prob_low_odds,
+                max_bankroll_pct=self.config.agent_max_single_pct,
+                min_stake=self.config.min_stake,
+                max_stake_eur=self.config.max_stake,
+                survival_mode=survival_mode,
             )
 
             rec = BetRecommendation(
@@ -681,6 +692,10 @@ class WinamaxBettingAgent:
                         max_odds=self.config.max_odds,
                         min_prob_threshold=self.config.min_prob_threshold,
                         min_prob_low_odds=self.config.min_prob_low_odds,
+                        max_bankroll_pct=self.config.agent_max_single_pct,
+                        min_stake=self.config.min_stake,
+                        max_stake_eur=self.config.max_stake,
+                        survival_mode=survival_mode,
                     )
                     stake = kelly_res.final_stake_eur if (not kelly_res.is_rejected and kelly_res.final_stake_eur > 0) else self.config.min_stake
                     top_rec = BetRecommendation(
@@ -832,6 +847,8 @@ class WinamaxBettingAgent:
             max_stake=self.config.parlay_max_stake,
             min_leg_prob=self.config.parlay_min_prob,
             min_ev=self.config.min_ev_threshold,
+            max_bankroll_pct=self.config.agent_max_parlay_pct,
+            survival_mode=survival_mode,
         )
 
         top_parlay = parlays[0] if parlays else None
@@ -890,6 +907,8 @@ class WinamaxBettingAgent:
                     max_odds=self.config.longshot_max_odds,
                     max_stake=self.config.longshot_max_stake,
                     min_stake=self.config.longshot_min_stake,
+                    max_bankroll_pct=self.config.agent_max_longshot_pct,
+                    survival_mode=survival_mode,
                 )
                 if not micro_kelly.is_rejected and micro_kelly.final_stake_eur > 0:
                     opp.recommended_stake = micro_kelly.final_stake_eur
@@ -925,6 +944,8 @@ class WinamaxBettingAgent:
                 max_odds=self.config.longshot_max_odds,
                 max_stake=self.config.longshot_max_stake,
                 min_stake=self.config.longshot_min_stake,
+                max_bankroll_pct=self.config.agent_max_longshot_pct,
+                survival_mode=survival_mode,
             )
             longshot_rec = BetRecommendation(
                 competition=best_ls.competition,

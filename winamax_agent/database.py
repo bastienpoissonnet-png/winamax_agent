@@ -144,6 +144,27 @@ class WinamaxDB:
                     remaining_requests TEXT,
                     payload_json TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS agent_decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    run_id INTEGER REFERENCES analysis_runs(id) ON DELETE SET NULL,
+                    recommendation_id INTEGER REFERENCES recommendations(id) ON DELETE SET NULL,
+                    bet_id INTEGER REFERENCES bets(id) ON DELETE SET NULL,
+                    decision_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    section TEXT DEFAULT '',
+                    match_title TEXT DEFAULT '',
+                    selection_label TEXT DEFAULT '',
+                    odds REAL DEFAULT 0.0,
+                    ev_pct REAL DEFAULT 0.0,
+                    kelly_stake REAL DEFAULT 0.0,
+                    decided_stake REAL DEFAULT 0.0,
+                    confidence_factor REAL DEFAULT 1.0,
+                    rationale TEXT DEFAULT '',
+                    decided_by TEXT DEFAULT 'gemini',
+                    survival_mode INTEGER NOT NULL DEFAULT 0
+                );
                 """
             )
             row = conn.execute("SELECT id FROM bankroll_state WHERE id = 1").fetchone()
@@ -568,6 +589,251 @@ class WinamaxDB:
             except Exception:
                 d["report"] = {}
             return d
+
+    def get_analysis_run(self, run_id: int) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM analysis_runs WHERE id = ?", (int(run_id),)
+            ).fetchone()
+            if row is None:
+                return None
+            d = dict(row)
+            try:
+                d["report"] = json.loads(d["report_json"])
+            except Exception:
+                d["report"] = {}
+            return d
+
+    def get_run_recommendations(self, run_id: int) -> Dict[str, int]:
+        """Retourne le mapping section -> rec_id pour un run d'analyse donné."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, section FROM recommendations WHERE run_id = ? ORDER BY id ASC",
+                (int(run_id),),
+            ).fetchall()
+            out: Dict[str, int] = {}
+            for r in rows:
+                out.setdefault(str(r["section"]), int(r["id"]))
+            return out
+
+    def add_recommendation(
+        self,
+        run_id: Optional[int],
+        section: str,
+        match_title: str,
+        selection_label: str,
+        odds: float,
+        recommended_stake: float,
+        home_team: str = "",
+        away_team: str = "",
+        competition: str = "",
+        kickoff: str = "",
+        market_name: str = "",
+        selection_key: str = "",
+        ev_pct: float = 0.0,
+        model_prob_pct: float = 0.0,
+        is_fallback: bool = False,
+        legs_json: Optional[str] = None,
+    ) -> int:
+        if (not home_team or not away_team) and " vs " in match_title:
+            parts = match_title.split(" vs ", 1)
+            home_team = home_team or parts[0].strip()
+            away_team = away_team or parts[1].strip()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO recommendations (
+                    run_id, section, match_title, home_team, away_team, competition,
+                    kickoff, market_name, selection_label, selection_key,
+                    odds, recommended_stake, ev_pct, model_prob_pct, is_fallback, legs_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    section,
+                    match_title,
+                    home_team,
+                    away_team,
+                    competition,
+                    kickoff,
+                    market_name,
+                    selection_label,
+                    selection_key,
+                    float(odds),
+                    float(recommended_stake),
+                    float(ev_pct),
+                    float(model_prob_pct),
+                    1 if is_fallback else 0,
+                    legs_json,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    # ------------------------------------------------------------------
+    # Journal des décisions autonomes de l'Agent (Expérience 50 €)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_decision_dict(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["survival_mode"] = bool(d.get("survival_mode", 0))
+        return d
+
+    def save_agent_decision(
+        self,
+        run_id: Optional[int],
+        decision_type: str,
+        status: str,
+        rationale: str = "",
+        recommendation_id: Optional[int] = None,
+        section: str = "",
+        match_title: str = "",
+        selection_label: str = "",
+        odds: float = 0.0,
+        ev_pct: float = 0.0,
+        kelly_stake: float = 0.0,
+        decided_stake: float = 0.0,
+        confidence_factor: float = 1.0,
+        decided_by: str = "gemini",
+        survival_mode: bool = False,
+    ) -> Dict[str, Any]:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO agent_decisions (
+                    created_at, run_id, recommendation_id, bet_id, decision_type, status,
+                    section, match_title, selection_label, odds, ev_pct, kelly_stake,
+                    decided_stake, confidence_factor, rationale, decided_by, survival_mode
+                ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now,
+                    run_id,
+                    recommendation_id,
+                    decision_type,
+                    status,
+                    section,
+                    match_title,
+                    selection_label,
+                    round(float(odds), 2),
+                    round(float(ev_pct), 2),
+                    round(float(kelly_stake), 2),
+                    round(float(decided_stake), 2),
+                    round(float(confidence_factor), 2),
+                    rationale.strip(),
+                    decided_by,
+                    1 if survival_mode else 0,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM agent_decisions WHERE id = ?", (int(cursor.lastrowid),)
+            ).fetchone()
+            return self._row_to_decision_dict(row)
+
+    def get_agent_decision(self, decision_id: int) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_decisions WHERE id = ?", (int(decision_id),)
+            ).fetchone()
+            return self._row_to_decision_dict(row) if row else None
+
+    def mark_agent_decision_placed(self, decision_id: int, bet_id: int) -> Dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_decisions WHERE id = ?", (int(decision_id),)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Décision #{decision_id} introuvable.")
+            if row["status"] != "pending_confirm":
+                raise ValueError(
+                    f"La décision #{decision_id} a déjà été traitée (statut : '{row['status']}')."
+                )
+            conn.execute(
+                "UPDATE agent_decisions SET status = 'placed', bet_id = ? WHERE id = ?",
+                (int(bet_id), int(decision_id)),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_decisions WHERE id = ?", (int(decision_id),)
+            ).fetchone()
+            return self._row_to_decision_dict(updated)
+
+    def mark_agent_decision_skipped(self, decision_id: int) -> Dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_decisions WHERE id = ?", (int(decision_id),)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Décision #{decision_id} introuvable.")
+            if row["status"] == "placed":
+                raise ValueError(f"La décision #{decision_id} est déjà placée.")
+            if row["status"] == "no_bet":
+                raise ValueError(f"La décision #{decision_id} est un NO BET.")
+            conn.execute(
+                "UPDATE agent_decisions SET status = 'skipped' WHERE id = ?",
+                (int(decision_id),),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_decisions WHERE id = ?", (int(decision_id),)
+            ).fetchone()
+            return self._row_to_decision_dict(updated)
+
+    def list_agent_decisions(self, limit: int = 15) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(100, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM agent_decisions ORDER BY id DESC LIMIT ?", (safe_limit,)
+            ).fetchall()
+            return [self._row_to_decision_dict(r) for r in rows]
+
+    def get_agent_performance_stats(self) -> Dict[str, Any]:
+        """Compare les statistiques du journal de l'Agent (agent_decision) vs les paris Radar/manuels."""
+        with self._connect() as conn:
+            d_agg = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN status = 'no_bet' THEN 1 ELSE 0 END) AS no_bet_count,
+                    SUM(CASE WHEN status = 'placed' THEN 1 ELSE 0 END) AS placed_count,
+                    SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped_count,
+                    SUM(CASE WHEN status = 'pending_confirm' THEN 1 ELSE 0 END) AS pending_confirm_count
+                FROM agent_decisions
+                """
+            ).fetchone()
+
+            def _bucket_stats(where_clause: str) -> Dict[str, Any]:
+                row = conn.execute(
+                    f"""
+                    SELECT
+                        SUM(CASE WHEN status = 'win' THEN 1 ELSE 0 END) AS wins,
+                        SUM(CASE WHEN status = 'loss' THEN 1 ELSE 0 END) AS losses,
+                        SUM(CASE WHEN status = 'void' THEN 1 ELSE 0 END) AS voids,
+                        SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+                        COALESCE(SUM(CASE WHEN status IN ('win', 'loss') THEN stake ELSE 0.0 END), 0.0) AS staked,
+                        COALESCE(SUM(CASE WHEN status IN ('win', 'loss') THEN net_profit ELSE 0.0 END), 0.0) AS profit
+                    FROM bets
+                    WHERE {where_clause}
+                    """
+                ).fetchone()
+                staked = float(row["staked"] or 0.0)
+                profit = float(row["profit"] or 0.0)
+                return {
+                    "wins": int(row["wins"] or 0),
+                    "losses": int(row["losses"] or 0),
+                    "voids": int(row["voids"] or 0),
+                    "pending": int(row["pending"] or 0),
+                    "staked": round(staked, 2),
+                    "profit": round(profit, 2),
+                    "roi_pct": round((profit / staked) * 100.0, 2) if staked > 0 else 0.0,
+                }
+
+            return {
+                "no_bet_count": int(d_agg["no_bet_count"] or 0),
+                "placed_count": int(d_agg["placed_count"] or 0),
+                "skipped_count": int(d_agg["skipped_count"] or 0),
+                "pending_confirm_count": int(d_agg["pending_confirm_count"] or 0),
+                "agent": _bucket_stats("source = 'agent_decision'"),
+                "radar": _bucket_stats("source != 'agent_decision'"),
+            }
 
     # ------------------------------------------------------------------
     # Cache persistant The Odds API & suivi de quota

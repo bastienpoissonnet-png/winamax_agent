@@ -95,6 +95,8 @@ def find_best_parlays(
     max_stake: float = 15.0,
     min_leg_prob: float = 0.60,
     min_ev: float = 0.005,
+    max_bankroll_pct: float = 0.10,
+    survival_mode: bool = False,
 ) -> List[ParlayOpportunity]:
     """Generates and ranks intelligent 2-3 leg parlays from high-probability candidate selections.
 
@@ -157,6 +159,8 @@ def find_best_parlays(
                 min_odds=min_odds,
                 max_odds=max_odds,
                 max_stake=max_stake,
+                max_bankroll_pct=max_bankroll_pct,
+                survival_mode=survival_mode,
             )
 
             if kelly_res.is_rejected or kelly_res.final_stake_eur <= 0.0:

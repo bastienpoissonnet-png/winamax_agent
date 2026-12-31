@@ -17,6 +17,7 @@ import asyncio
 import logging
 import re
 import sys
+from dataclasses import fields as dataclass_fields
 from datetime import datetime, time as dt_time
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
@@ -29,6 +30,8 @@ from winamax_agent.agent import WinamaxBettingAgent
 from winamax_agent.assistant import WinamaxAssistant
 from winamax_agent.config import AgentConfig
 from winamax_agent.database import WinamaxDB
+from winamax_agent.models.parlays import ParlayLeg, ParlayOpportunity
+from winamax_agent.portfolio_manager import AutonomousPortfolioManager, PortfolioDecisionResult
 from winamax_agent.reporting.discord_notifier import (
     DISCORD_COLOR_GRAY,
     DISCORD_COLOR_GREEN,
@@ -285,8 +288,181 @@ def build_report_card_specs(
     return specs
 
 
-def build_bankroll_embed(bankroll: Dict[str, Any], quota: Dict[str, Any]) -> discord.Embed:
-    """Construit l'embed de synthèse bankroll + quota API."""
+def _filter_dataclass_kwargs(cls: Any, data: Dict[str, Any]) -> Dict[str, Any]:
+    allowed = {f.name for f in dataclass_fields(cls)}
+    return {k: v for k, v in data.items() if k in allowed}
+
+
+def reconstruct_daily_report(data: Dict[str, Any]) -> DailyReport:
+    """Reconstruit un DailyReport depuis analysis_runs.report_json (pour bouton Radar persistant)."""
+    def _rec(raw: Any) -> Optional[BetRecommendation]:
+        if not isinstance(raw, dict):
+            return None
+        return BetRecommendation(**_filter_dataclass_kwargs(BetRecommendation, raw))
+
+    def _parlay(raw: Any) -> Optional[ParlayOpportunity]:
+        if not isinstance(raw, dict):
+            return None
+        legs = [
+            ParlayLeg(**_filter_dataclass_kwargs(ParlayLeg, l))
+            for l in (raw.get("legs") or [])
+            if isinstance(l, dict)
+        ]
+        kwargs = _filter_dataclass_kwargs(ParlayOpportunity, raw)
+        kwargs["legs"] = legs
+        return ParlayOpportunity(**kwargs)
+
+    return DailyReport(
+        timestamp=str(data.get("timestamp", "")),
+        total_matches_analyzed=int(data.get("total_matches_analyzed", 0)),
+        total_markets_analyzed=int(data.get("total_markets_analyzed", 0)),
+        positive_ev_count=int(data.get("positive_ev_count", 0)),
+        match_of_the_day=_rec(data.get("match_of_the_day")),
+        top_recommendation=_rec(data.get("top_recommendation")),
+        secondary_recommendations=[r for r in (_rec(x) for x in (data.get("secondary_recommendations") or [])) if r is not None],
+        top_parlay=_parlay(data.get("top_parlay")),
+        secondary_parlays=[p for p in (_parlay(x) for x in (data.get("secondary_parlays") or [])) if p is not None],
+        longshot_recommendation=_rec(data.get("longshot_recommendation")),
+        current_bankroll=data.get("current_bankroll"),
+        total_profit=data.get("total_profit"),
+    )
+
+
+def build_agent_decision_specs(result: PortfolioDecisionResult) -> List[Dict[str, Any]]:
+    """Construit les cartes Discord du bloc principal 'Décision autonome de l'Agent'."""
+    by_label = {
+        "gemini": "Arbitrage Gemini + garde-fous Kelly",
+        "quantitative_fallback": "Fallback quantitatif pur",
+        "hard_rule": "Filtre quantitatif strict",
+    }.get(result.decided_by, result.decided_by)
+    survival_tag = " • 🛡️ MODE SURVIE" if result.survival_mode else ""
+
+    if result.action == "no_bet" or not result.picks:
+        return [
+            {
+                "embed": {
+                    "title": f"⏸️ DÉCISION AGENT : NO BET{survival_tag}",
+                    "description": (
+                        f"**{result.summary_rationale}**\n\n"
+                        f"• Candidats qualifiés (EV ≥ +2%) : **{result.candidates_considered}**\n"
+                        f"• Budget d'exposition restant : **{result.remaining_budget_eur:.2f} €** "
+                        f"*(plafond {result.max_exposure_eur:.2f} € • {result.pending_exposure_eur:.2f} € en cours)*"
+                    ),
+                    "color": DISCORD_COLOR_GRAY,
+                    "footer": {"text": f"Expérience 50 € • {by_label}"},
+                },
+                "decision_id": None,
+            }
+        ]
+
+    specs: List[Dict[str, Any]] = []
+    for i, pick in enumerate(result.picks, 1):
+        c = pick.candidate
+        section_label = BET_TYPE_LABELS.get(c.section, c.section.upper())
+        cf_txt = f"{pick.confidence_factor:.2f}x"
+        stake_line = f"💰 **Mise décidée : {pick.decided_stake:.2f} €**"
+        if pick.confidence_factor < 1.0:
+            stake_line += f" *(Kelly {c.kelly_stake:.2f} € × {cf_txt})*"
+        else:
+            stake_line += f" *(plafond autorisé : {c.max_allowed_stake:.2f} €)*"
+
+        specs.append(
+            {
+                "embed": {
+                    "title": f"🤖 DÉCISION AGENT #{i} — {section_label}{survival_tag}",
+                    "description": (
+                        f"**{c.match_title}**\n"
+                        f"*{c.competition}{f' — {c.kickoff}' if c.kickoff else ''}*\n"
+                        f"Sélection : **`{c.selection_label}`** @ **{c.odds:.2f}**\n"
+                        f"📊 EV : **{c.ev_pct:+.2f}%** | Proba modèle : **{c.model_prob_pct:.1f}%**\n"
+                        f"{stake_line}\n\n"
+                        f"🧠 *{pick.rationale}*"
+                    ),
+                    "color": DISCORD_COLOR_BLUE,
+                    "footer": {
+                        "text": f"Décision #{pick.decision_id} • {by_label} • Budget restant avant pari : {result.remaining_budget_eur:.2f} €"
+                    },
+                },
+                "decision_id": pick.decision_id,
+            }
+        )
+    return specs
+
+
+def build_compact_radar_embed(report: DailyReport) -> Dict[str, Any]:
+    """Construit l'embed résumé du Radar consultatif (détail dépliable à la demande)."""
+    def _line(label: str, rec: Optional[BetRecommendation]) -> str:
+        if rec is None:
+            return f"• **{label}** : aucun pari"
+        tag = "🟡 [SECOURS]" if rec.is_fallback else "🟢 [EV+]"
+        return f"• **{label}** {tag} : {rec.match_title} — `{rec.selection_label}` @ **{rec.winamax_odds:.2f}** (EV {rec.ev_pct:+.1f}%)"
+
+    lines = [
+        _line("Match du Jour", report.match_of_the_day),
+        _line("Pari Simple", report.top_recommendation),
+    ]
+    if report.top_parlay is None:
+        lines.append("• **Combiné** : aucun combiné")
+    else:
+        p = report.top_parlay
+        tag = "🟡 [SECOURS]" if p.is_fallback else "🟢 [EV+]"
+        lines.append(
+            f"• **Combiné** {tag} : {p.legs_count} sélections @ **{p.total_odds:.2f}** (EV {p.combined_ev_pct:+.1f}%)"
+        )
+    lines.append(_line("Cote Osée", report.longshot_recommendation))
+
+    sec_valid = len([r for r in report.secondary_recommendations if not r.is_fallback and r.ev_pct > 0])
+    if sec_valid:
+        lines.append(f"• **Autres EV > 0** : {sec_valid} opportunité(s) supplémentaire(s)")
+
+    return {
+        "title": "📊 Radar / Suggestions (consultatif)",
+        "description": "\n".join(lines),
+        "color": DISCORD_COLOR_GRAY,
+        "footer": {"text": "Clique ci-dessous pour déplier les 4 cartes détaillées avec leurs boutons [✅ Pari pris]."},
+    }
+
+
+def build_decisions_embed(decisions: List[Dict[str, Any]]) -> discord.Embed:
+    """Construit l'embed /decisions listant le journal autonome de l'Agent."""
+    if not decisions:
+        return discord.Embed(
+            title="🤖 Journal des décisions de l'Agent",
+            description="Aucune décision enregistrée pour le moment.",
+            color=DISCORD_COLOR_GRAY,
+        )
+    status_icons = {
+        "pending_confirm": "⏳ À confirmer",
+        "placed": "✅ Placé",
+        "skipped": "❌ Ignoré",
+        "no_bet": "⏸️ NO BET",
+    }
+    lines: List[str] = []
+    for d in decisions:
+        badge = status_icons.get(d["status"], d["status"])
+        date_str = str(d.get("created_at", ""))[:10]
+        if d["decision_type"] == "no_bet":
+            lines.append(f"**#{d['id']}** [{date_str}] {badge}\n↳ *{d['rationale']}*")
+        else:
+            lines.append(
+                f"**#{d['id']}** [{date_str}] {badge} — {d['match_title']}\n"
+                f"↳ `{d['selection_label']}` @ **{float(d['odds']):.2f}** | "
+                f"Mise **{float(d['decided_stake']):.2f} €** (EV {float(d['ev_pct']):+.1f}%)"
+            )
+            if d.get("rationale"):
+                lines.append(f"   *{d['rationale'][:180]}*")
+    desc = "\n".join(lines)
+    if len(desc) > 3950:
+        desc = desc[:3940] + "\n…"
+    return discord.Embed(title=f"🤖 Journal des décisions ({len(decisions)} dernières)", description=desc, color=DISCORD_COLOR_BLUE)
+
+
+def build_bankroll_embed(
+    bankroll: Dict[str, Any],
+    quota: Dict[str, Any],
+    agent_stats: Optional[Dict[str, Any]] = None,
+) -> discord.Embed:
+    """Construit l'embed de synthèse bankroll + Agent vs Radar + quota API."""
     profit = float(bankroll["total_profit"])
     current_val = float(bankroll["current_bankroll"])
     available_val = float(bankroll.get("available_bankroll", current_val))
@@ -303,6 +479,18 @@ def build_bankroll_embed(bankroll: Dict[str, Any], quota: Dict[str, Any]) -> dis
     embed.add_field(name="Profit net", value=f"**{profit:+.2f} €**", inline=True)
     embed.add_field(name="ROI", value=f"{bankroll['roi_pct']:+.2f}%", inline=True)
     embed.add_field(name="Winrate", value=f"{bankroll['win_rate_pct']:.1f}% ({bankroll['wins']}V / {bankroll['losses']}D / {bankroll['voids']}N)", inline=False)
+    if agent_stats:
+        ag = agent_stats["agent"]
+        rd = agent_stats["radar"]
+        embed.add_field(
+            name="🤖 Agent Autonome vs 📊 Radar",
+            value=(
+                f"**Agent** : {ag['profit']:+.2f} € (ROI {ag['roi_pct']:+.1f}%, {ag['wins']}V/{ag['losses']}D) • "
+                f"{agent_stats['placed_count']} placés / {agent_stats['skipped_count']} ignorés / {agent_stats['no_bet_count']} NO BET\n"
+                f"**Radar/Manuel** : {rd['profit']:+.2f} € (ROI {rd['roi_pct']:+.1f}%, {rd['wins']}V/{rd['losses']}D)"
+            ),
+            inline=False,
+        )
     remaining = quota.get("remaining_requests")
     quota_txt = f"**{remaining}** req. restantes" if remaining is not None else "Non connu (aucun appel live)"
     if quota.get("last_fetched_at"):
@@ -384,16 +572,26 @@ def build_settlement_embed(bet: Dict[str, Any], bankroll: Dict[str, Any]) -> dis
 # ---------------------------------------------------------------------------
 
 class ConfirmBetModal(discord.ui.Modal, title="Enregistrer le pari pris"):
-    """Modal pré-rempli avec la mise Kelly et la cote Winamax avant insertion en SQLite."""
+    """Modal pré-rempli avec la mise Kelly/décidée et la cote Winamax avant insertion en SQLite."""
 
-    def __init__(self, db: WinamaxDB, recommendation: Dict[str, Any]) -> None:
+    def __init__(
+        self,
+        db: WinamaxDB,
+        recommendation: Dict[str, Any],
+        default_stake: Optional[float] = None,
+        source: str = "discord_button",
+        decision_id: Optional[int] = None,
+    ) -> None:
         super().__init__()
         self.db = db
         self.rec = recommendation
+        self.source = source
+        self.decision_id = decision_id
+        stake_prefill = float(default_stake) if default_stake is not None else float(recommendation["recommended_stake"])
 
         self.stake_input = discord.ui.TextInput(
             label="Mise réelle (€)",
-            default=f"{float(recommendation['recommended_stake']):.2f}",
+            default=f"{stake_prefill:.2f}",
             required=True,
             max_length=16,
         )
@@ -424,9 +622,9 @@ class ConfirmBetModal(discord.ui.Modal, title="Enregistrer le pari pris"):
 
             note = (self.note_input.value or "").strip()
             loop = asyncio.get_running_loop()
-            bet = await loop.run_in_executor(
-                None,
-                lambda: self.db.record_bet(
+
+            def _save() -> Dict[str, Any]:
+                bet_row = self.db.record_bet(
                     match_title=self.rec["match_title"],
                     selection_label=self.rec["selection_label"],
                     stake=stake,
@@ -441,9 +639,13 @@ class ConfirmBetModal(discord.ui.Modal, title="Enregistrer le pari pris"):
                     status="pending",
                     settlement_note=note,
                     legs_json=self.rec.get("legs_json"),
-                    source="discord_button",
-                ),
-            )
+                    source=self.source,
+                )
+                if self.decision_id is not None:
+                    self.db.mark_agent_decision_placed(self.decision_id, int(bet_row["id"]))
+                return bet_row
+
+            bet = await loop.run_in_executor(None, _save)
             pot_win = round(stake * (odds - 1.0), 2)
             real_ev_pct = compute_real_ev_pct(self.rec.get("model_prob_pct"), odds)
             desc_lines = [
@@ -520,6 +722,163 @@ class TakeBetButton(
         await interaction.response.send_modal(ConfirmBetModal(db=bot.db, recommendation=rec))
 
 
+class PlaceAgentBetButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"winamax:agent_place:(?P<decision_id>\d+)",
+):
+    """Bouton persistant [✅ Placé sur Winamax] pour une décision autonome de l'Agent."""
+
+    def __init__(self, decision_id: int) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label="Placé sur Winamax",
+                emoji="✅",
+                style=discord.ButtonStyle.success,
+                custom_id=f"winamax:agent_place:{decision_id}",
+            )
+        )
+        self.decision_id = decision_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> "PlaceAgentBetButton":
+        return cls(decision_id=int(match["decision_id"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot = interaction.client
+        if not isinstance(bot, WinamaxDiscordBot):
+            await interaction.response.send_message("❌ Bot non initialisé.", ephemeral=True)
+            return
+        if not bot.is_allowed_channel(interaction.channel_id):
+            await interaction.response.send_message("⛔ Salon non autorisé.", ephemeral=True)
+            return
+
+        loop = asyncio.get_running_loop()
+        decision = await loop.run_in_executor(None, bot.db.get_agent_decision, self.decision_id)
+        if decision is None:
+            await interaction.response.send_message(f"❌ Décision #{self.decision_id} introuvable.", ephemeral=True)
+            return
+        if decision["status"] != "pending_confirm":
+            await interaction.response.send_message(
+                f"ℹ️ Décision #{self.decision_id} déjà traitée (statut : `{decision['status']}`).",
+                ephemeral=True,
+            )
+            return
+
+        rec = await loop.run_in_executor(None, bot.db.get_recommendation, int(decision["recommendation_id"]))
+        if rec is None:
+            await interaction.response.send_message("❌ Recommandation associée introuvable.", ephemeral=True)
+            return
+
+        await interaction.response.send_modal(
+            ConfirmBetModal(
+                db=bot.db,
+                recommendation=rec,
+                default_stake=float(decision["decided_stake"]),
+                source="agent_decision",
+                decision_id=self.decision_id,
+            )
+        )
+
+
+class SkipAgentBetButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"winamax:agent_skip:(?P<decision_id>\d+)",
+):
+    """Bouton persistant [❌ Ignoré] pour une décision autonome de l'Agent."""
+
+    def __init__(self, decision_id: int) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label="Ignoré",
+                emoji="❌",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"winamax:agent_skip:{decision_id}",
+            )
+        )
+        self.decision_id = decision_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> "SkipAgentBetButton":
+        return cls(decision_id=int(match["decision_id"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot = interaction.client
+        if not isinstance(bot, WinamaxDiscordBot):
+            await interaction.response.send_message("❌ Bot non initialisé.", ephemeral=True)
+            return
+        if not bot.is_allowed_channel(interaction.channel_id):
+            await interaction.response.send_message("⛔ Salon non autorisé.", ephemeral=True)
+            return
+
+        loop = asyncio.get_running_loop()
+        try:
+            decision = await loop.run_in_executor(None, bot.db.mark_agent_decision_skipped, self.decision_id)
+            await interaction.response.send_message(
+                f"⏭️ Décision #{decision['id']} (**{decision['match_title']}**) marquée comme **ignorée**."
+            )
+        except Exception as e:
+            await interaction.response.send_message(f"❌ {e}", ephemeral=True)
+
+
+class ExpandRadarButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"winamax:radar:(?P<run_id>\d+)",
+):
+    """Bouton persistant [📊 Voir le Radar détaillé] dépliant les 4 cartes classiques à la demande."""
+
+    def __init__(self, run_id: int) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label="Voir le Radar détaillé",
+                emoji="📊",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"winamax:radar:{run_id}",
+            )
+        )
+        self.run_id = run_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> "ExpandRadarButton":
+        return cls(run_id=int(match["run_id"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot = interaction.client
+        if not isinstance(bot, WinamaxDiscordBot):
+            await interaction.response.send_message("❌ Bot non initialisé.", ephemeral=True)
+            return
+        if not bot.is_allowed_channel(interaction.channel_id):
+            await interaction.response.send_message("⛔ Salon non autorisé.", ephemeral=True)
+            return
+
+        await interaction.response.defer(thinking=True)
+        loop = asyncio.get_running_loop()
+        run_row = await loop.run_in_executor(None, bot.db.get_analysis_run, self.run_id)
+        if run_row is None or not run_row.get("report"):
+            await interaction.followup.send(f"❌ Rapport #{self.run_id} introuvable en base.", ephemeral=True)
+            return
+
+        report = reconstruct_daily_report(run_row["report"])
+        rec_ids = await loop.run_in_executor(None, bot.db.get_run_recommendations, self.run_id)
+        bankroll_snap = await loop.run_in_executor(None, bot.db.get_bankroll)
+        await bot.publish_radar_details(interaction.channel, report, rec_ids, bankroll_snap)
+        await interaction.followup.send(f"📊 Radar détaillé (analyse #{self.run_id}) affiché ci-dessous.")
+
+
 # ---------------------------------------------------------------------------
 # Classe principale du Bot Discord
 # ---------------------------------------------------------------------------
@@ -545,6 +904,7 @@ class WinamaxDiscordBot(commands.Bot):
             db=self.db,
             agent_factory=self.create_agent,
             api_key=config.gemini_api_key,
+            portfolio_manager_factory=self.create_portfolio_manager,
         )
         self.allowed_channel_ids: Set[int] = set(config.discord_channel_ids)
         if config.discord_channel_id:
@@ -560,6 +920,13 @@ class WinamaxDiscordBot(commands.Bot):
     def create_agent(self) -> WinamaxBettingAgent:
         return WinamaxBettingAgent(config=self.config, db=self.db)
 
+    def create_portfolio_manager(self) -> AutonomousPortfolioManager:
+        return AutonomousPortfolioManager(
+            db=self.db,
+            config=self.config,
+            gemini_api_key=self.config.gemini_api_key,
+        )
+
     def is_allowed_channel(self, channel_id: Optional[int]) -> bool:
         if channel_id is None:
             return False
@@ -568,7 +935,7 @@ class WinamaxDiscordBot(commands.Bot):
         return channel_id in self.allowed_channel_ids
 
     async def setup_hook(self) -> None:
-        self.add_dynamic_items(TakeBetButton)
+        self.add_dynamic_items(TakeBetButton, PlaceAgentBetButton, SkipAgentBetButton, ExpandRadarButton)
         # Reconfigure les horaires de boucle selon la config (.env)
         digest_time = dt_time(
             hour=self.config.digest_hour,
@@ -593,17 +960,20 @@ class WinamaxDiscordBot(commands.Bot):
         if not self.auto_settlement_task.is_running():
             self.auto_settlement_task.start()
 
-    async def publish_report(
+    async def publish_radar_details(
         self,
         channel: discord.abc.Messageable,
         report: DailyReport,
         rec_ids: Dict[str, int],
+        bankroll_snap: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Publie toutes les cartes d'un rapport avec leurs boutons persistants."""
-        loop = asyncio.get_running_loop()
-        bankroll_snap = await loop.run_in_executor(None, self.db.get_bankroll)
+        """Publie les 4 cartes détaillées du Radar avec leurs boutons [✅ Pari pris]."""
+        if bankroll_snap is None:
+            loop = asyncio.get_running_loop()
+            bankroll_snap = await loop.run_in_executor(None, self.db.get_bankroll)
         specs = build_report_card_specs(report, rec_ids=rec_ids, bankroll_snapshot=bankroll_snap)
-        for spec in specs:
+        # Saute l'en-tête déjà affiché (specs[0])
+        for spec in specs[1:]:
             embed = discord.Embed.from_dict(spec["embed"])
             rec_id = spec.get("rec_id")
             if rec_id is not None:
@@ -613,16 +983,58 @@ class WinamaxDiscordBot(commands.Bot):
             else:
                 await channel.send(embed=embed)
 
-    async def run_and_save_analysis(self, force_refresh: bool = False) -> Tuple[DailyReport, Dict[str, int]]:
-        """Exécute le pipeline quantitatif et persiste le rapport dans SQLite (non-bloquant)."""
+    async def publish_report(
+        self,
+        channel: discord.abc.Messageable,
+        report: DailyReport,
+        rec_ids: Dict[str, int],
+        run_id: Optional[int] = None,
+        portfolio_decision: Optional[PortfolioDecisionResult] = None,
+    ) -> None:
+        """Publie l'en-tête, la Décision autonome de l'Agent, puis le résumé compact du Radar."""
+        loop = asyncio.get_running_loop()
+        bankroll_snap = await loop.run_in_executor(None, self.db.get_bankroll)
+        header_spec = build_report_card_specs(report, rec_ids=rec_ids, bankroll_snapshot=bankroll_snap)[0]
+        header_embed = discord.Embed.from_dict(header_spec["embed"])
+        if portfolio_decision and portfolio_decision.survival_mode:
+            header_embed.set_footer(text="🛡️ MODE SURVIE ACTIF (capital < seuil) — plafonds réduits automatiquement")
+        await channel.send(embed=header_embed)
+
+        if portfolio_decision is not None:
+            for d_spec in build_agent_decision_specs(portfolio_decision):
+                embed = discord.Embed.from_dict(d_spec["embed"])
+                dec_id = d_spec.get("decision_id")
+                if dec_id is not None:
+                    view = discord.ui.View(timeout=None)
+                    view.add_item(PlaceAgentBetButton(decision_id=int(dec_id)))
+                    view.add_item(SkipAgentBetButton(decision_id=int(dec_id)))
+                    await channel.send(embed=embed, view=view)
+                else:
+                    await channel.send(embed=embed)
+
+        radar_embed = discord.Embed.from_dict(build_compact_radar_embed(report))
+        if run_id is not None:
+            radar_view = discord.ui.View(timeout=None)
+            radar_view.add_item(ExpandRadarButton(run_id=int(run_id)))
+            await channel.send(embed=radar_embed, view=radar_view)
+        else:
+            await channel.send(embed=radar_embed)
+
+    async def run_and_save_analysis(
+        self,
+        force_refresh: bool = False,
+    ) -> Tuple[DailyReport, int, Dict[str, int], PortfolioDecisionResult]:
+        """Exécute le pipeline quantitatif, sauvegarde SQLite et prend la décision autonome."""
         async with self._analysis_lock:
             loop = asyncio.get_running_loop()
 
-            def _worker() -> Tuple[DailyReport, Dict[str, int]]:
+            def _worker() -> Tuple[DailyReport, int, Dict[str, int], PortfolioDecisionResult]:
                 agent = self.create_agent()
                 report = agent.run_daily_analysis(force_refresh=force_refresh)
-                _, rec_ids = self.db.save_analysis_run(report)
-                return report, rec_ids
+                run_id, rec_ids = self.db.save_analysis_run(report)
+                pm = self.create_portfolio_manager()
+                decision = pm.decide_and_record(report=report, run_id=run_id, rec_ids=rec_ids)
+                return report, run_id, rec_ids, decision
 
             return await loop.run_in_executor(None, _worker)
 
@@ -672,8 +1084,8 @@ class WinamaxDiscordBot(commands.Bot):
 
         logger.info("Lancement du digest quotidien automatique...")
         try:
-            report, rec_ids = await self.run_and_save_analysis(force_refresh=False)
-            await self.publish_report(channel, report, rec_ids)
+            report, run_id, rec_ids, decision = await self.run_and_save_analysis(force_refresh=False)
+            await self.publish_report(channel, report, rec_ids, run_id=run_id, portfolio_decision=decision)
         except Exception as e:
             logger.error("Erreur lors du digest quotidien : %s", e, exc_info=True)
             await channel.send(f"⚠️ Erreur lors du digest quotidien : `{e}`")
@@ -732,7 +1144,13 @@ class WinamaxDiscordBot(commands.Bot):
             await message.channel.send(chunk)
 
         if reply.generated_report is not None and reply.rec_ids is not None:
-            await self.publish_report(message.channel, reply.generated_report, reply.rec_ids)
+            await self.publish_report(
+                message.channel,
+                reply.generated_report,
+                reply.rec_ids,
+                run_id=reply.run_id,
+                portfolio_decision=reply.portfolio_decision,
+            )
 
     # ------------------------------------------------------------------
     # Slash Commands
@@ -747,16 +1165,16 @@ class WinamaxDiscordBot(commands.Bot):
                 return
             await interaction.response.defer(thinking=True)
             try:
-                report, rec_ids = await self.run_and_save_analysis(force_refresh=force)
+                report, run_id, rec_ids, decision = await self.run_and_save_analysis(force_refresh=force)
                 await interaction.followup.send(
-                    f"✅ Analyse terminée ({report.total_matches_analyzed} matchs, {report.positive_ev_count} EV > 0)."
+                    f"✅ Analyse #{run_id} terminée ({report.total_matches_analyzed} matchs, {report.positive_ev_count} EV > 0)."
                 )
-                await self.publish_report(interaction.channel, report, rec_ids)
+                await self.publish_report(interaction.channel, report, rec_ids, run_id=run_id, portfolio_decision=decision)
             except Exception as e:
                 logger.error("Erreur /analyse: %s", e, exc_info=True)
                 await interaction.followup.send(f"❌ Erreur pendant l'analyse : `{e}`")
 
-        @self.tree.command(name="bankroll", description="Affiche l'état de la bankroll, ROI, winrate et quota API.")
+        @self.tree.command(name="bankroll", description="Affiche l'état de la bankroll, Agent vs Radar et quota API.")
         async def cmd_bankroll(interaction: discord.Interaction) -> None:
             if not self.is_allowed_channel(interaction.channel_id):
                 await interaction.response.send_message("⛔ Commande réservée au salon dédié.", ephemeral=True)
@@ -764,7 +1182,19 @@ class WinamaxDiscordBot(commands.Bot):
             loop = asyncio.get_running_loop()
             bankroll = await loop.run_in_executor(None, self.db.get_bankroll)
             quota = await loop.run_in_executor(None, self.db.get_odds_quota_info)
-            await interaction.response.send_message(embed=build_bankroll_embed(bankroll, quota))
+            agent_stats = await loop.run_in_executor(None, self.db.get_agent_performance_stats)
+            await interaction.response.send_message(embed=build_bankroll_embed(bankroll, quota, agent_stats=agent_stats))
+
+        @self.tree.command(name="decisions", description="Consulte le journal des décisions autonomes de l'Agent.")
+        @app_commands.describe(limite="Nombre de décisions à afficher (1 à 25)")
+        async def cmd_decisions(interaction: discord.Interaction, limite: int = 10) -> None:
+            if not self.is_allowed_channel(interaction.channel_id):
+                await interaction.response.send_message("⛔ Commande réservée au salon dédié.", ephemeral=True)
+                return
+            safe_limit = max(1, min(25, limite))
+            loop = asyncio.get_running_loop()
+            decisions = await loop.run_in_executor(None, lambda: self.db.list_agent_decisions(limit=safe_limit))
+            await interaction.response.send_message(embed=build_decisions_embed(decisions))
 
         @self.tree.command(name="paris", description="Liste les paris actuellement en cours (pending).")
         async def cmd_paris(interaction: discord.Interaction) -> None:

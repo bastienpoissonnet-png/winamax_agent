@@ -69,6 +69,10 @@ class TestWinamaxAssistant(unittest.TestCase):
         latest = assistant.get_latest_report()
         self.assertEqual(latest["run_id"], analysis["run_id"])
 
+        decisions = assistant.get_agent_decisions(limit=5)
+        self.assertIn("stats", decisions)
+        self.assertIn("decisions", decisions)
+
     def test_chat_tool_calling_loop(self):
         try:
             import google.genai  # noqa: F401
