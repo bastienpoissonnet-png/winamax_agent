@@ -337,6 +337,45 @@ class TestAgentIntegration(unittest.TestCase):
             dc_opps = [o for o in opps if "Double Chance" in o.market_type or o.selection_key in ("1x", "x2")]
             self.assertEqual(dc_opps, [], f"Double Chance trouvée pour {fix.home_team} vs {fix.away_team}")
 
+    def test_kelly_uses_available_bankroll_and_caps_stakes(self):
+        """When pending bets tie up part of the bankroll, Kelly sizing and caps use available cash only."""
+        from winamax_agent.database import WinamaxDB
+
+        db_path = Path(self.temp_dir) / "avail.db"
+        db = WinamaxDB(db_path=db_path, default_initial_bankroll=50.0)
+        db.record_bet("Man City vs Tottenham", "Victoire Man City (1)", stake=45.0, odds=1.64, status="pending")
+
+        cfg = AgentConfig(
+            odds_api_key="",
+            simulation_mode=True,
+            total_bankroll=50.0,
+            min_stake=1.0,
+            max_stake=20.0,
+            min_ev_threshold=0.0,
+            output_dir=Path(self.temp_dir),
+            db_path=db_path,
+        )
+        agent = WinamaxBettingAgent(config=cfg, db=db)
+        report = agent.run_daily_analysis()
+        self.assertEqual(report.current_bankroll, 5.0)
+        for rec in [report.match_of_the_day, report.top_recommendation, report.longshot_recommendation, *report.secondary_recommendations]:
+            if rec is not None:
+                self.assertLessEqual(rec.stake_eur, 5.0)
+        for p in [report.top_parlay, *report.secondary_parlays]:
+            if p is not None:
+                self.assertLessEqual(p.recommended_stake, 5.0)
+
+        # Fully tied up bankroll (0.00 € available) -> all recommended stakes drop to 0.00 €
+        db.record_bet("Arsenal vs Chelsea", "Victoire Arsenal (1)", stake=5.0, odds=1.80, status="pending")
+        report_zero = agent.run_daily_analysis()
+        self.assertEqual(report_zero.current_bankroll, 0.0)
+        for rec in [report_zero.match_of_the_day, report_zero.top_recommendation, report_zero.longshot_recommendation, *report_zero.secondary_recommendations]:
+            if rec is not None:
+                self.assertEqual(rec.stake_eur, 0.0)
+        for p in [report_zero.top_parlay, *report_zero.secondary_parlays]:
+            if p is not None:
+                self.assertEqual(p.recommended_stake, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

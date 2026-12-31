@@ -138,11 +138,26 @@ def build_report_card_specs(
     )
 
     if bankroll_snapshot:
-        bankroll_val = float(bankroll_snapshot.get("current_bankroll", 0.0))
+        current_val = float(bankroll_snapshot.get("current_bankroll", 0.0))
+        available_val = float(bankroll_snapshot.get("available_bankroll", current_val))
+        pending_exp = float(bankroll_snapshot.get("pending_exposure", 0.0))
+        pending_cnt = int(bankroll_snapshot.get("pending_count", 0))
         profit_val = float(bankroll_snapshot.get("total_profit", 0.0))
     else:
-        bankroll_val = float(report.current_bankroll if report.current_bankroll is not None else 0.0)
+        current_val = float(report.current_bankroll if report.current_bankroll is not None else 0.0)
+        available_val = current_val
+        pending_exp = 0.0
+        pending_cnt = 0
         profit_val = float(report.total_profit if report.total_profit is not None else 0.0)
+
+    if pending_exp > 0:
+        bankroll_line = (
+            f"💼 **Solde dispo :** {available_val:.2f} € "
+            f"({pending_exp:.2f} € en cours sur {pending_cnt} pari(s) • "
+            f"Total : {current_val:.2f} € | Profit : {profit_val:+.2f} €)"
+        )
+    else:
+        bankroll_line = f"💼 **Solde dispo :** {available_val:.2f} € ({profit_val:+.2f} €)"
 
     specs: List[Dict[str, Any]] = [
         {
@@ -151,7 +166,7 @@ def build_report_card_specs(
                 "description": (
                     f"📊 **Marchés scannés :** {report.total_markets_analyzed} sur {report.total_matches_analyzed} rencontres\n"
                     f"✨ **Opportunités EV > 0 :** {report.positive_ev_count}\n"
-                    f"💼 **Solde :** {bankroll_val:.2f} € ({profit_val:+.2f} €)\n"
+                    f"{bankroll_line}\n"
                     f"📌 **Statut global :** {'🟡 *Présence d’options de secours*' if has_fallback else '🟢 *Sélections validées (EV > 0)*'}"
                 ),
                 "color": header_color,
@@ -273,18 +288,21 @@ def build_report_card_specs(
 def build_bankroll_embed(bankroll: Dict[str, Any], quota: Dict[str, Any]) -> discord.Embed:
     """Construit l'embed de synthèse bankroll + quota API."""
     profit = float(bankroll["total_profit"])
+    current_val = float(bankroll["current_bankroll"])
+    available_val = float(bankroll.get("available_bankroll", current_val))
     color = DISCORD_COLOR_GREEN if profit >= 0 else DISCORD_COLOR_RED
     embed = discord.Embed(title="💼 Bankroll & Performance", color=color)
-    embed.add_field(name="Capital initial", value=f"{bankroll['initial_bankroll']:.2f} €", inline=True)
-    embed.add_field(name="Solde actuel", value=f"**{bankroll['current_bankroll']:.2f} €**", inline=True)
-    embed.add_field(name="Profit net", value=f"**{profit:+.2f} €**", inline=True)
-    embed.add_field(name="ROI", value=f"{bankroll['roi_pct']:+.2f}%", inline=True)
-    embed.add_field(name="Winrate", value=f"{bankroll['win_rate_pct']:.1f}% ({bankroll['wins']}V / {bankroll['losses']}D / {bankroll['voids']}N)", inline=True)
+    embed.add_field(name="Solde dispo (cash)", value=f"**{available_val:.2f} €**", inline=True)
     embed.add_field(
         name="En cours",
-        value=f"{bankroll['pending_count']} pari(s) ({bankroll['pending_exposure']:.2f} € exposés)",
+        value=f"{bankroll['pending_count']} pari(s) ({bankroll['pending_exposure']:.2f} €)",
         inline=True,
     )
+    embed.add_field(name="Capital total", value=f"{current_val:.2f} €", inline=True)
+    embed.add_field(name="Capital initial", value=f"{bankroll['initial_bankroll']:.2f} €", inline=True)
+    embed.add_field(name="Profit net", value=f"**{profit:+.2f} €**", inline=True)
+    embed.add_field(name="ROI", value=f"{bankroll['roi_pct']:+.2f}%", inline=True)
+    embed.add_field(name="Winrate", value=f"{bankroll['win_rate_pct']:.1f}% ({bankroll['wins']}V / {bankroll['losses']}D / {bankroll['voids']}N)", inline=False)
     remaining = quota.get("remaining_requests")
     quota_txt = f"**{remaining}** req. restantes" if remaining is not None else "Non connu (aucun appel live)"
     if quota.get("last_fetched_at"):
@@ -339,11 +357,22 @@ def build_settlement_embed(bet: Dict[str, Any], bankroll: Dict[str, Any]) -> dis
         title = f"⚪ Pari #{bet['id']} ANNULÉ (remboursé)"
         color = DISCORD_COLOR_GRAY
 
+    current_val = float(bankroll["current_bankroll"])
+    available_val = float(bankroll.get("available_bankroll", current_val))
+    pending_exp = float(bankroll.get("pending_exposure", 0.0))
+    if pending_exp > 0:
+        solde_line = (
+            f"💼 Solde dispo : **{available_val:.2f} €** "
+            f"({pending_exp:.2f} € encore en cours • Total : {current_val:.2f} € | profit : {bankroll['total_profit']:+.2f} €)"
+        )
+    else:
+        solde_line = f"💼 Solde dispo : **{available_val:.2f} €** (profit : {bankroll['total_profit']:+.2f} €)"
+
     desc = (
         f"**{bet['match_title']}**\n"
         f"Sélection : `{bet['selection_label']}` @ **{float(bet['odds']):.2f}**\n"
         f"Mise : **{float(bet['stake']):.2f} €** | Résultat net : **{float(bet['net_profit']):+.2f} €**\n"
-        f"💼 Nouveau solde : **{bankroll['current_bankroll']:.2f} €** (profit : {bankroll['total_profit']:+.2f} €)"
+        f"{solde_line}"
     )
     if bet.get("settlement_note"):
         desc += f"\n*{bet['settlement_note']}*"

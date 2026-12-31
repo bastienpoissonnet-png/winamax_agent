@@ -53,13 +53,15 @@ class WinamaxBettingAgent:
         if self.db is not None:
             try:
                 b_data = self.db.get_bankroll()
-                self.config.total_bankroll = float(b_data.get("current_bankroll", self.config.total_bankroll))
+                avail = float(b_data.get("available_bankroll", b_data.get("current_bankroll", self.config.total_bankroll)))
+                self.config.total_bankroll = avail
                 self.bankroll_data = b_data
             except Exception as e:
                 logger.warning(f"Impossible de charger la bankroll SQLite: {e}")
                 self.bankroll_data = {
                     "initial_bankroll": self.config.total_bankroll,
                     "current_bankroll": self.config.total_bankroll,
+                    "available_bankroll": self.config.total_bankroll,
                     "total_profit": 0.0,
                 }
         else:
@@ -84,6 +86,15 @@ class WinamaxBettingAgent:
                     "total_profit": 0.0,
                     "history": [],
                 }
+
+    def _cap_stake_to_available(self, stake: float) -> float:
+        """Plafonne une mise au cash réellement disponible quand SQLite est actif."""
+        if self.db is None:
+            return stake
+        available = max(0.0, float(self.config.total_bankroll))
+        if available < self.config.min_stake:
+            return 0.0
+        return round(min(float(stake), available), 2)
 
     def notify_discord(self, report: DailyReport) -> bool:
         """Sends daily report to Discord webhook if configured."""
@@ -391,7 +402,8 @@ class WinamaxBettingAgent:
         if self.db is not None:
             try:
                 b_data = self.db.get_bankroll()
-                self.config.total_bankroll = float(b_data["current_bankroll"])
+                avail = float(b_data.get("available_bankroll", b_data["current_bankroll"]))
+                self.config.total_bankroll = avail
                 self.bankroll_data = b_data
             except Exception as e:
                 logger.warning(f"Impossible de rafraîchir la bankroll SQLite: {e}")
@@ -1000,6 +1012,27 @@ class WinamaxBettingAgent:
                     away_team=best_high_fb.away_team,
                     selection_key=best_high_fb.selection_key,
                 )
+
+        # Plafonnement strict de toutes les mises conseillées au solde réellement disponible
+        if self.db is not None:
+            for rec_item in [match_of_the_day, top_rec, longshot_rec, *secondary_recs]:
+                if rec_item is None:
+                    continue
+                capped = self._cap_stake_to_available(rec_item.stake_eur)
+                if capped != rec_item.stake_eur:
+                    rec_item.stake_eur = capped
+                    rec_item.stake_details = (
+                        f"{rec_item.stake_details} | Plafonné au solde dispo ({self.config.total_bankroll:.2f} €)."
+                    )
+            for p_item in [top_parlay, *secondary_parlays]:
+                if p_item is None:
+                    continue
+                capped_p = self._cap_stake_to_available(p_item.recommended_stake)
+                if capped_p != p_item.recommended_stake:
+                    p_item.recommended_stake = capped_p
+                    p_item.stake_details = (
+                        f"{p_item.stake_details} | Plafonné au solde dispo ({self.config.total_bankroll:.2f} €)."
+                    )
 
         return DailyReport(
             timestamp=timestamp,

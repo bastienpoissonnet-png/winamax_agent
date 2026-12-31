@@ -200,10 +200,13 @@ class WinamaxDB:
             decided = wins + losses
             win_rate_pct = round((wins / decided) * 100.0, 1) if decided > 0 else 0.0
             roi_pct = round((settled_profit / settled_staked) * 100.0, 2) if settled_staked > 0 else 0.0
+            current_bankroll = round(float(state["current_bankroll"]), 2)
+            available_bankroll = round(max(0.0, current_bankroll - pending_exposure), 2)
 
             return {
                 "initial_bankroll": round(float(state["initial_bankroll"]), 2),
-                "current_bankroll": round(float(state["current_bankroll"]), 2),
+                "current_bankroll": current_bankroll,
+                "available_bankroll": available_bankroll,
                 "total_profit": round(float(state["total_profit"]), 2),
                 "updated_at": state["updated_at"],
                 "pending_count": pending_count,

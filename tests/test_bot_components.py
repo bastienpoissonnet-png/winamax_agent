@@ -101,6 +101,27 @@ class TestBotComponents(unittest.TestCase):
         if report.top_recommendation:
             self.assertIn(report.top_recommendation.bookmaker, specs[2]["embed"]["description"])
 
+    def test_pending_bet_shows_available_balance_in_header_and_bankroll_embed(self):
+        self.db.record_bet("Manchester City vs Tottenham Hotspur", "Victoire Manchester City (1)", stake=10.0, odds=1.64, status="pending")
+        bk = self.db.get_bankroll()
+        self.assertEqual(bk["available_bankroll"], 40.0)
+        self.assertEqual(bk["pending_exposure"], 10.0)
+
+        agent = WinamaxBettingAgent(config=self.config, db=self.db)
+        report = agent.run_daily_analysis()
+        _, rec_ids = self.db.save_analysis_run(report)
+        specs = build_report_card_specs(report, rec_ids=rec_ids, bankroll_snapshot=bk)
+        header_desc = specs[0]["embed"]["description"]
+        self.assertIn("40.00 €", header_desc)
+        self.assertIn("10.00 € en cours", header_desc)
+        self.assertIn("Total : 50.00 €", header_desc)
+
+        bk_embed = build_bankroll_embed(bk, self.db.get_odds_quota_info())
+        fields = {f.name: f.value for f in bk_embed.fields}
+        self.assertIn("40.00 €", fields["Solde dispo (cash)"])
+        self.assertIn("10.00 €", fields["En cours"])
+        self.assertIn("50.00 €", fields["Capital total"])
+
 
 if __name__ == "__main__":
     unittest.main()

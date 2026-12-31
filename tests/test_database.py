@@ -26,6 +26,7 @@ class TestWinamaxDatabase(unittest.TestCase):
         data = self.db.get_bankroll()
         self.assertEqual(data["initial_bankroll"], 100.0)
         self.assertEqual(data["current_bankroll"], 100.0)
+        self.assertEqual(data["available_bankroll"], 100.0)
         self.assertEqual(data["total_profit"], 0.0)
         self.assertEqual(data["pending_count"], 0)
         self.assertEqual(data["wins"], 0)
@@ -46,11 +47,13 @@ class TestWinamaxDatabase(unittest.TestCase):
         self.assertEqual(bet1["status"], "pending")
         self.assertEqual(self.db.get_bankroll()["pending_exposure"], 10.0)
         self.assertEqual(self.db.get_bankroll()["current_bankroll"], 100.0)
+        self.assertEqual(self.db.get_bankroll()["available_bankroll"], 90.0)
 
         settled1 = self.db.settle_bet(bet1["id"], "win", note="2-0")
         self.assertEqual(settled1["status"], "win")
         self.assertEqual(settled1["net_profit"], 11.0)
         self.assertEqual(self.db.get_bankroll()["current_bankroll"], 111.0)
+        self.assertEqual(self.db.get_bankroll()["available_bankroll"], 111.0)
 
         # Double settlement must raise
         with self.assertRaises(ValueError):
@@ -82,6 +85,7 @@ class TestWinamaxDatabase(unittest.TestCase):
         voided = self.db.settle_bet(bet3["id"], "void")
         self.assertEqual(voided["net_profit"], 0.0)
         self.assertEqual(self.db.get_bankroll()["current_bankroll"], 106.0)
+        self.assertEqual(self.db.get_bankroll()["available_bankroll"], 106.0)
         self.assertEqual(self.db.get_bankroll()["voids"], 1)
 
     def test_record_bet_validation(self):
